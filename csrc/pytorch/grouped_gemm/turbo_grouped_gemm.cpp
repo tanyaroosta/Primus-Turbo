@@ -81,7 +81,7 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
         grid_x = (int32_t) grid_x_hint;
     } else {
         constexpr int64_t ALIGN = primus_turbo::detail::MXFP8_PADDING_ALIGN_SIZE;
-        const int64_t total_m_upper =
+        const int64_t     total_m_upper =
             ((int64_t) total_m_in + group_num * ALIGN + ALIGN - 1) / ALIGN * ALIGN;
         grid_x = (int32_t) ((total_m_upper + 255) / 256);
     }
@@ -105,15 +105,16 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
                     reinterpret_cast<const dtype::float8_e8m0 *>(a_scales.data_ptr());
                 params.b_scale_ptr =
                     reinterpret_cast<const dtype::float8_e8m0 *>(b_scales.data_ptr());
-                params.group_lens_ptr = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
+                params.group_lens_ptr   = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
                 params.a_group_offs_ptr = reinterpret_cast<const int64_t *>(group_offs.data_ptr());
                 params.c_group_offs_ptr =
                     c_group_offs.has_value()
                         ? reinterpret_cast<const int64_t *>(c_group_offs->data_ptr())
                         : reinterpret_cast<const int64_t *>(group_offs.data_ptr());
-                params.c_padding_align_mask = c_group_offs.has_value()
-                    ? (int32_t) (primus_turbo::detail::MXFP8_PADDING_ALIGN_SIZE - 1)
-                    : 0;
+                params.c_padding_align_mask =
+                    c_group_offs.has_value()
+                        ? (int32_t) (primus_turbo::detail::MXFP8_PADDING_ALIGN_SIZE - 1)
+                        : 0;
                 params.group_num = (int32_t) group_num; params.total_m = (int32_t) total_m_in;
                 params.n = (int32_t) n; params.k = (int32_t) k;
                 params.workspace = workspace.data_ptr(); params.workspace_size = ws_size;
@@ -177,7 +178,7 @@ static at::Tensor launch_mxfp8_grouped_wgrad(at::Tensor &lhs, at::Tensor &lhs_sc
                     reinterpret_cast<const dtype::float8_e8m0 *>(lhs_scales.data_ptr());
                 params.rhs_scale_ptr =
                     reinterpret_cast<const dtype::float8_e8m0 *>(rhs_scales.data_ptr());
-                params.group_lens_ptr = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
+                params.group_lens_ptr   = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
                 params.a_group_offs_ptr = reinterpret_cast<const int64_t *>(group_offs.data_ptr());
                 params.group_num = (int32_t) group_num; params.total_m = (int32_t) total_m;
                 params.n = (int32_t) n; params.k = (int32_t) k;
