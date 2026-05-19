@@ -34,14 +34,18 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
     if (pid_m >= M_g || pid_n >= (int32_t) n)
         return;
 
+    tile.reserve_pinned_regs();
+
     const uint32_t lane_id = tile.lane_id;
     const uint32_t warp_id = tile.warp_id;
     const uint32_t warp_m  = tile.warp_m;
     const uint32_t warp_n  = tile.warp_n;
 
-    const AType    *a_base_ptr   = a_grp_ptr + (int64_t) pid_m * k;
-    const BType    *b_base_ptr   = b_grp_ptr + (int64_t) pid_n * k;
-    const uint32_t  scale_cols   = (k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE;
+    const AType *a_base_ptr = a_grp_ptr + (int64_t) pid_m * k;
+    const BType *b_base_ptr = b_grp_ptr + (int64_t) pid_n * k;
+    // Per-row stride of the PRESHUFFLED scale workspace; padded to 4.
+    const uint32_t scale_cols =
+        (((k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE) + 3) / 4 * 4;
     const uint32_t *a_s_base_ptr = a_s_grp_ptr + (int64_t) pid_m * scale_cols;
     const uint32_t *b_s_base_ptr = b_s_grp_ptr + (int64_t) pid_n * scale_cols;
 
@@ -110,6 +114,8 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
     GemmTile::template load_scale_subtile_pinned<GemmTile::PIN_BS0>(
         b_s_smem_tile[cur][warp_n].u32_ptr(), scale_lds_offset);
 
+    // Drain prologue ds_reads before LDG below — both target cur[0,1].
+    wait_lgkmcnt<0>();
     if (k_iters > 2) {
         tile.template load_a_gmem_to_smem_half_srd<0>(a_srd, ldg_offsets, a_smem_tile[cur],
                                                       2 * DATA_STRIDE);
@@ -132,6 +138,9 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
     const uint32_t s_smem_off = __builtin_amdgcn_readfirstlane((warp_id * 64 + scale_sts_offset) *
                                                                (uint32_t) sizeof(uint32_t));
     const uint32_t scale_gmem_byte_off = scale_ldg_offset * (uint32_t) sizeof(uint32_t);
+
+    // Re-assert pinned reservation right before main MFMA loop entry.
+    tile.reserve_pinned_regs();
 
     // ── Main loop ──
     const uint32_t main_iters = k_iters > 3 ? k_iters - 3 : 0;
@@ -339,12 +348,15 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
                                            GemmTile::PIN_BS1, 1, 1>();
     }
 
+    wait_lgkmcnt<0>();
+    __builtin_amdgcn_s_barrier();
+
     // ── Store C ──
     __builtin_amdgcn_sched_barrier(0);
     uint32_t c_stg_offsets[4];
     tile.compute_stg_offsets(c_stg_offsets);
-    CType *c_stg_base_ptr = c_grp_ptr + (int64_t) pid_m * n + pid_n +
-                            warp_id / 2 * 64 * (int64_t) n + warp_id % 2 * 64;
+    CType *c_stg_base_ptr =
+        c_grp_ptr + (int64_t) pid_m * n + pid_n + warp_id / 2 * 64 * (int64_t) n + warp_id % 2 * 64;
     const bool is_boundary_tile = (pid_m + 256 > M_g) || (pid_n + 256 > (int32_t) n);
 
     if (!is_boundary_tile) {
@@ -415,9 +427,11 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4w
     GemmTile tile(threadIdx.x, 0, n, k);
     tile.reserve_pinned_regs();
 
-    const uint32_t scale_cols     = (k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE;
-    const int32_t  tiles_per_group = grid_m * grid_n;
-    const int32_t  total_tiles     = tiles_per_group * group_num;
+    // Padded to match preshuffle's packed-block output stride.
+    const uint32_t scale_cols =
+        (((k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE) + 3) / 4 * 4;
+    const int32_t tiles_per_group = grid_m * grid_n;
+    const int32_t total_tiles     = tiles_per_group * group_num;
     for (int32_t tile_id = (int32_t) blockIdx.x; tile_id < total_tiles;
          tile_id += (int32_t) gridDim.x) {
         const int32_t group_id = tile_id / tiles_per_group;
@@ -459,8 +473,8 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4w
             static_cast<uint32_t>(static_cast<uint64_t>(c_group_offs_ptr[group_id]) >> 32));
         const int64_t c_group_offset =
             (static_cast<int64_t>(c_off_hi) << 32) | static_cast<int64_t>(c_off_lo);
-        CType *c_grp_ptr = c_ptr + c_group_offset * (int64_t) n;
-        const int32_t M_g_in = (M_g + c_padding_align_mask) & ~c_padding_align_mask;
+        CType        *c_grp_ptr = c_ptr + c_group_offset * (int64_t) n;
+        const int32_t M_g_in    = (M_g + c_padding_align_mask) & ~c_padding_align_mask;
 
         turbo_grouped_gemm_mxfp8_compute_tile<GemmTile, AType, BType, CType>(
             tile, a_smem_tile, b_smem_tile, a_s_smem_tile, b_s_smem_tile, a_grp_ptr, b_grp_ptr,

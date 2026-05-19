@@ -492,6 +492,15 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
             torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual_perg(b_internal, b_dtype, True, True)
         )
 
+        # Tight `grid_x_hint = ceil(max(group_lens) / 256)` lets the
+        # persistent kernel size its outer tile loop to the actual largest
+        # group rather than the pessimistic ``total_M`` upper bound the cpp
+        # fallback computes from input shape alone.  Without this the loop
+        # iterates ~B× more tile_ids than necessary (all early-skip), which
+        # for B≥16 collapses fwd/dgrad TFLOPS to ~40-60% of peak.  Single
+        # D2H sync per call; negligible vs kernel time.
+        grid_x_hint = (int(group_lens.max().item()) + 255) // 256
+
         # Inputs read from the padded layout via ``group_offs_padded``;
         # output is written directly to the unpadded (total_M, N) buffer
         # via ``c_group_offs``.  When balanced + aligned the two layouts
@@ -506,6 +515,7 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
             out_dtype,
             c_group_offs=group_offs,
             total_m_out=a.size(0),
+            grid_x_hint=grid_x_hint,
         )
 
         ctx.save_for_backward(
@@ -521,6 +531,7 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
         ctx.out_dtype = out_dtype
         ctx.num_cu = num_cu
         ctx.trans_b = trans_b
+        ctx.grid_x_hint = grid_x_hint
         return out
 
     @staticmethod
@@ -563,6 +574,7 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
             ctx.out_dtype,
             c_group_offs=group_offs,
             total_m_out=grad_out.size(0),
+            grid_x_hint=ctx.grid_x_hint,
         )
 
         # wgrad: dB = dC^T @ A via fixed-NT variable-K turbo.  Operates

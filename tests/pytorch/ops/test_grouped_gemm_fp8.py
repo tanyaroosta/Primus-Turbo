@@ -195,8 +195,12 @@ def _run_grouped_gemm_fp8_deterministic_test(
     # Skip invalid granularity/block_size combinations
     if granularity == ScalingGranularity.BLOCKWISE and block_size is None:
         pytest.skip("BLOCKWISE granularity requires block_size to be set.")
-    if granularity != ScalingGranularity.BLOCKWISE and block_size is not None:
-        pytest.skip("Only BLOCKWISE granularity supports block_size.")
+    if (
+        granularity != ScalingGranularity.BLOCKWISE
+        and granularity != ScalingGranularity.MX_BLOCKWISE
+        and block_size is not None
+    ):
+        pytest.skip("Only BLOCKWISE / MX_BLOCKWISE granularity supports block_size.")
     if _check_hit_int32_limit(B, M, N, K):
         pytest.skip("Shape hits int32 indexing limit (numel >= 2**31).")
 
@@ -237,7 +241,13 @@ def _run_grouped_gemm_fp8_deterministic_test(
     out_ref.backward(grad_out)
     torch.cuda.synchronize()
 
-    config = Float8QuantConfig(format=format, granularity=granularity, block_size=block_size)
+    # MX_BLOCKWISE requires E8M0 scale dtype; others use FP32 (default).
+    if granularity == ScalingGranularity.MX_BLOCKWISE:
+        config = Float8QuantConfig(
+            format=format, granularity=granularity, block_size=block_size, scale_dtype=ScaleDtype.E8M0
+        )
+    else:
+        config = Float8QuantConfig(format=format, granularity=granularity, block_size=block_size)
 
     def _run_once():
         a = a0.detach().clone().requires_grad_(True)
@@ -389,6 +399,38 @@ def test_grouped_gemm_fp8_blockwise_triton_deterministic(
         balance=balance,
         backend=backend,
         block_size=block_size,
+        repeats=10,
+    )
+
+
+# MX_BLOCKWISE deterministic — turbo backend only; only runs on gfx950.
+# Limited to trans_b=True: the TT-layout path routes through a Python-level
+# transpose+pad layer whose downstream allocator non-determinism is out of
+# scope for the kernel determinism test.
+@pytest.mark.parametrize("B", _DET_B_VALUES)
+@pytest.mark.parametrize("M", _DET_M_VALUES)
+@pytest.mark.parametrize("NK", _DET_NK_VALUES)
+@pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
+@pytest.mark.parametrize("format", FORMAT_VALUES)
+@pytest.mark.parametrize("trans_b", [True])
+@pytest.mark.parametrize("balance", [True, False])
+@pytest.mark.deterministic
+def test_grouped_gemm_fp8_mx_blockwise_deterministic(B, M, NK, ori_dtype, format, trans_b, balance):
+    if get_device_compute_capability() != (9, 5):
+        pytest.skip("MXFP8 grouped GEMM requires gfx950 (MI350/MI355).")
+    N, K = NK
+    _run_grouped_gemm_fp8_deterministic_test(
+        B=B,
+        M=M,
+        N=N,
+        K=K,
+        ori_dtype=ori_dtype,
+        format=format,
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        trans_b=trans_b,
+        balance=balance,
+        backend=BackendType.TURBO,
+        block_size=32,
         repeats=10,
     )
 

@@ -18,7 +18,8 @@ namespace primus_turbo {
 // dgrad (A+B scales) and wgrad (LHS+RHS scales).
 template <int BLOCK_THREADS, int CHUNK_COLS>
 __device__ __forceinline__ void preshuffle_one_tile(const uint8_t *__restrict__ in,
-                                                    uint32_t *__restrict__ out, const int cols) {
+                                                    uint32_t *__restrict__ out, const int in_cols,
+                                                    const int out_cols) {
     static_assert(CHUNK_COLS % 4 == 0, "CHUNK_COLS must be /4 aligned");
     static_assert(BLOCK_THREADS >= CHUNK_COLS, "BLOCK_THREADS must be >= CHUNK_COLS");
 
@@ -26,13 +27,16 @@ __device__ __forceinline__ void preshuffle_one_tile(const uint8_t *__restrict__ 
 
     const int tid = threadIdx.x;
 
-    for (int col_start = 0; col_start < cols; col_start += CHUNK_COLS) {
-        const int chunk_cols = min(CHUNK_COLS, cols - col_start);
+    // Iterate over padded out_cols; [in_cols, out_cols) is zero-padded.
+    for (int col_start = 0; col_start < out_cols; col_start += CHUNK_COLS) {
+        const int chunk_cols    = min(CHUNK_COLS, out_cols - col_start);
+        const int in_chunk_cols = max(0, min(chunk_cols, in_cols - col_start));
 
 #pragma unroll
         for (int row = 0; row < 16; ++row) {
             if (tid < chunk_cols) {
-                s_tile[row * CHUNK_COLS + tid] = in[row * cols + col_start + tid];
+                s_tile[row * CHUNK_COLS + tid] =
+                    (tid < in_chunk_cols) ? in[row * in_cols + col_start + tid] : (uint8_t) 0;
             }
         }
         __syncthreads();
@@ -55,46 +59,51 @@ __device__ __forceinline__ void preshuffle_one_tile(const uint8_t *__restrict__ 
 template <int BLOCK_THREADS, int CHUNK_COLS>
 __global__ __launch_bounds__(BLOCK_THREADS, 4) void preshuffle_scale_16x4_dual_kernel(
     const uint8_t *__restrict__ in0, uint32_t *__restrict__ out0, const int rows0,
-    const uint8_t *__restrict__ in1, uint32_t *__restrict__ out1, const int cols) {
+    const uint8_t *__restrict__ in1, uint32_t *__restrict__ out1, const int in_cols,
+    const int out_cols) {
 
     const int      blocks0 = rows0 / 16;
     const int      bid     = blockIdx.x;
     const uint8_t *in;
     uint32_t      *out;
     if (bid < blocks0) {
-        in  = in0 + (size_t) bid * 16 * cols;
-        out = out0 + (size_t) bid * 16 * cols;
+        in  = in0 + (size_t) bid * 16 * in_cols;
+        out = out0 + (size_t) bid * 16 * out_cols;
     } else {
         const int sb = bid - blocks0;
-        in           = in1 + (size_t) sb * 16 * cols;
-        out          = out1 + (size_t) sb * 16 * cols;
+        in           = in1 + (size_t) sb * 16 * in_cols;
+        out          = out1 + (size_t) sb * 16 * out_cols;
     }
-    preshuffle_one_tile<BLOCK_THREADS, CHUNK_COLS>(in, out, cols);
+    preshuffle_one_tile<BLOCK_THREADS, CHUNK_COLS>(in, out, in_cols, out_cols);
 }
 
 static constexpr int PRESHUFFLE_BLOCK_THREADS = 256;
 static constexpr int PRESHUFFLE_CHUNK_COLS    = 256;
 
-// rows0 / rows1 are multiples of 16 and cols a multiple of 4 by upstream
-// checks (per-group M_g % 128, N % 16, K % 128).
+// rows0 / rows1 are multiples of 16.  out_cols = round-up(in_cols, 4)
+// matches the packed 16x4-block layout consumed by the GEMM kernel.
 static inline void preshuffle_dual_launch(const uint8_t *in0, uint32_t *out0, int rows0,
                                           const uint8_t *in1, uint32_t *out1, int rows1, int cols,
                                           hipStream_t stream) {
-    const int grid = (rows0 + rows1) / 16;
+    const int grid     = (rows0 + rows1) / 16;
+    const int out_cols = (cols + 3) / 4 * 4;
     preshuffle_scale_16x4_dual_kernel<PRESHUFFLE_BLOCK_THREADS, PRESHUFFLE_CHUNK_COLS>
-        <<<grid, PRESHUFFLE_BLOCK_THREADS, 0, stream>>>(in0, out0, rows0, in1, out1, cols);
+        <<<grid, PRESHUFFLE_BLOCK_THREADS, 0, stream>>>(in0, out0, rows0, in1, out1, cols,
+                                                        out_cols);
 }
 
 // ── Workspace size ──
-//
-// Layout: [ A_scale_preshuf : total_M  * scale_cols * uint32 ]
-//         [ B_scale_preshuf : groups*N * scale_cols * uint32 ]
+// Layout: [ A_scale_preshuf : total_M * scale_cols_pad * uint32 ]
+//         [ B_scale_preshuf : groups*N * scale_cols_pad * uint32 ]
+// scale_cols_pad = round-up(scale_cols, 4) to fit the packed 16x4 layout.
 size_t turbo_grouped_gemm_mxfp8_workspace_size(int32_t total_m, int32_t group_num, int32_t n,
                                                int32_t k) {
-    constexpr int32_t MX_BLOCK_SIZE = 32;
-    const int32_t     scale_cols    = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
-    const size_t      a_scale_bytes = (size_t) total_m * scale_cols * sizeof(uint32_t);
-    const size_t b_scale_bytes = (size_t) group_num * (size_t) n * scale_cols * sizeof(uint32_t);
+    constexpr int32_t MX_BLOCK_SIZE  = 32;
+    const int32_t     scale_cols     = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
+    const int32_t     scale_cols_pad = (scale_cols + 3) / 4 * 4;
+    const size_t      a_scale_bytes  = (size_t) total_m * scale_cols_pad * sizeof(uint32_t);
+    const size_t      b_scale_bytes =
+        (size_t) group_num * (size_t) n * scale_cols_pad * sizeof(uint32_t);
     return a_scale_bytes + b_scale_bytes;
 }
 
@@ -108,7 +117,9 @@ void turbo_grouped_gemm_mxfp8_impl(const TurboGroupedGemmMXFP8Params<AType, BTyp
     const int32_t     n             = params.n;
     const int32_t     k             = params.k;
     const int32_t     scale_cols    = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
-    const size_t      a_scale_bytes = (size_t) total_m * scale_cols * sizeof(uint32_t);
+    // Padded to match preshuffle's packed-block output stride.
+    const int32_t scale_cols_pad = (scale_cols + 3) / 4 * 4;
+    const size_t  a_scale_bytes  = (size_t) total_m * scale_cols_pad * sizeof(uint32_t);
 
     auto *a_scale_preshuf = reinterpret_cast<uint32_t *>(params.workspace);
     auto *b_scale_preshuf =
@@ -126,11 +137,10 @@ void turbo_grouped_gemm_mxfp8_impl(const TurboGroupedGemmMXFP8Params<AType, BTyp
     dim3          block(256);
     turbo::turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4wave_persistent_kernel<AType, BType,
                                                                                   CType>
-        <<<grid, block, 0, params.stream>>>(params.a_ptr, params.b_ptr, a_scale_preshuf,
-                                            b_scale_preshuf, params.c_ptr, params.group_lens_ptr,
-                                            params.a_group_offs_ptr, params.c_group_offs_ptr,
-                                            params.c_padding_align_mask, group_num, (uint32_t) n,
-                                            (uint32_t) k, grid_m, grid_n);
+        <<<grid, block, 0, params.stream>>>(
+            params.a_ptr, params.b_ptr, a_scale_preshuf, b_scale_preshuf, params.c_ptr,
+            params.group_lens_ptr, params.a_group_offs_ptr, params.c_group_offs_ptr,
+            params.c_padding_align_mask, group_num, (uint32_t) n, (uint32_t) k, grid_m, grid_n);
 }
 
 // ── Explicit instantiations ──

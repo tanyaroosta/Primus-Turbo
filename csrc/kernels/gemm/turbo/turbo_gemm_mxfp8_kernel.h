@@ -179,8 +179,8 @@ public:
     template <uint32_t H>
     __device__ __forceinline__ void load_a_scale_gmem_to_smem_half_srd(
         const BufferSRD &a_s_srd, const uint32_t scale_ldg_offset, AScaleSmemSubtile (&a_s_smem)[4],
-        const uint32_t /*scale_sts_offset, hw auto-strides per lane*/,
-        const uint32_t scale_cols, int32_t extra_soffset = 0) {
+        const uint32_t /*scale_sts_offset, hw auto-strides per lane*/, const uint32_t scale_cols,
+        int32_t extra_soffset = 0) {
         static_assert(H < 2, "H must be 0 or 1");
         const uint32_t gmem_byte_offset = scale_ldg_offset * sizeof(uint32_t);
         const uint32_t smem_byte_offset =
@@ -198,8 +198,8 @@ public:
     template <uint32_t H>
     __device__ __forceinline__ void load_b_scale_gmem_to_smem_half_srd(
         const BufferSRD &b_s_srd, const uint32_t scale_ldg_offset, BScaleSmemSubtile (&b_s_smem)[4],
-        const uint32_t /*scale_sts_offset, hw auto-strides per lane*/,
-        const uint32_t scale_cols, int32_t extra_soffset = 0) {
+        const uint32_t /*scale_sts_offset, hw auto-strides per lane*/, const uint32_t scale_cols,
+        int32_t extra_soffset = 0) {
         static_assert(H < 2, "H must be 0 or 1");
         const uint32_t gmem_byte_offset = scale_ldg_offset * sizeof(uint32_t);
         const uint32_t smem_byte_offset =
@@ -463,7 +463,9 @@ public:
         ds_read_pinned<4, PIN_NEXT_S + 2, 512>(sbase);
         ds_read_pinned<4, PIN_NEXT_S + 3, 768>(sbase);
 
-        // WAR barrier
+        // WAR barrier: drain ds_reads before any warp issues LDG to the
+        // same LDS regions; s_barrier alone doesn't sync lgkmcnt.
+        wait_lgkmcnt<0>();
         __builtin_amdgcn_s_barrier();
 
         // MFMA #6-#15: GMEM->SMEM prefetch spread across MFMA gaps
@@ -543,9 +545,12 @@ __global__ __launch_bounds__(256, 1) void turbo_gemm_mxfp8_256x256x128_16x16x128
     if (pid_m >= (int32_t) m || pid_n >= (int32_t) n)
         return;
 
-    const AType    *a_base_ptr   = a_ptr + (int64_t) pid_m * k;
-    const BType    *b_base_ptr   = b_ptr + (int64_t) pid_n * k;
-    const uint32_t  scale_cols   = (k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE;
+    const AType *a_base_ptr = a_ptr + (int64_t) pid_m * k;
+    const BType *b_base_ptr = b_ptr + (int64_t) pid_n * k;
+    // Per-row stride of the PRESHUFFLED scale workspace; padded to a
+    // multiple of 4 to match preshuffle's packed (16-row × 4-col) layout.
+    const uint32_t scale_cols =
+        (((k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE) + 3) / 4 * 4;
     const uint32_t *a_s_base_ptr = a_s_ptr + (int64_t) pid_m * scale_cols;
     const uint32_t *b_s_base_ptr = b_s_ptr + (int64_t) pid_n * scale_cols;
 
@@ -614,6 +619,8 @@ __global__ __launch_bounds__(256, 1) void turbo_gemm_mxfp8_256x256x128_16x16x128
     GemmTile::template load_scale_subtile_pinned<GemmTile::PIN_BS0>(
         b_s_smem_tile[cur][warp_n].u32_ptr(), scale_lds_offset);
 
+    // Drain prologue ds_reads before LDG below — both target cur[0,1].
+    wait_lgkmcnt<0>();
     if (k_iters > 2) {
         tile.template load_a_gmem_to_smem_half_srd<0>(a_srd, ldg_offsets, a_smem_tile[cur],
                                                       2 * DATA_STRIDE);
@@ -626,7 +633,6 @@ __global__ __launch_bounds__(256, 1) void turbo_gemm_mxfp8_256x256x128_16x16x128
                                                             b_s_smem_tile[cur], scale_sts_offset,
                                                             scale_cols, 2 * SCALE_STRIDE);
     }
-    wait_lgkmcnt<0>();
 
     int32_t base_data_soff[4], base_scale_soff[4];
     tile.precompute_base_soff(base_data_soff, base_scale_soff, scale_cols);
@@ -885,15 +891,28 @@ __global__ void preshuffle_scale_16x4_kernel(const InT *in_scale_ptr, OutT *out_
     const int BLOCK_SIZE_COL = 4;
     const int tid            = threadIdx.x;
     const int bid            = blockIdx.x;
+    // Output stride padded so a trailing partial col-block (cols % 4 != 0)
+    // stays in this bid's region; workspace must size to match.
+    const int cols_pad = (cols + BLOCK_SIZE_COL - 1) / BLOCK_SIZE_COL * BLOCK_SIZE_COL;
 
     in_scale_ptr  = in_scale_ptr + bid * BLOCK_SIZE_ROW * cols;
-    out_scale_ptr = out_scale_ptr + bid * BLOCK_SIZE_ROW * cols;
+    out_scale_ptr = out_scale_ptr + bid * BLOCK_SIZE_ROW * cols_pad;
 
-    for (int i = 0; i < (cols / BLOCK_SIZE_COL); ++i) {
+    const int full_blocks = cols / BLOCK_SIZE_COL;
+    for (int i = 0; i < full_blocks; ++i) {
         const OutT val     = static_cast<OutT>(in_scale_ptr[tid % 16 * cols + tid / 16]);
         out_scale_ptr[tid] = val;
         in_scale_ptr += 4;
         out_scale_ptr += BLOCK_SIZE_ROW * BLOCK_SIZE_COL;
+    }
+    // Trailing partial col-block: write real cols, zero-pad the missing
+    // (4 - rem) slots so MFMA sees scale=0 there.
+    const int rem = cols - full_blocks * BLOCK_SIZE_COL;
+    if (rem > 0) {
+        const int row = tid % 16;
+        const int col = tid / 16;
+        out_scale_ptr[tid] =
+            (col < rem) ? static_cast<OutT>(in_scale_ptr[row * cols + col]) : OutT(0);
     }
 }
 
