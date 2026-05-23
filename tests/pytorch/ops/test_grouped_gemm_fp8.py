@@ -14,6 +14,7 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScaleDtype,
     ScalingGranularity,
+    check_mxfp8_support,
 )
 from primus_turbo.pytorch.core.utils import get_device_compute_capability
 from primus_turbo.pytorch.ops import grouped_gemm_fp8
@@ -416,8 +417,9 @@ def test_grouped_gemm_fp8_blockwise_triton_deterministic(
 @pytest.mark.parametrize("balance", [True, False])
 @pytest.mark.deterministic
 def test_grouped_gemm_fp8_mx_blockwise_deterministic(B, M, NK, ori_dtype, format, trans_b, balance):
-    if get_device_compute_capability() != (9, 5):
-        pytest.skip("MXFP8 grouped GEMM requires gfx950 (MI350/MI355).")
+    mxfp8_supported, reason = check_mxfp8_support()
+    if not mxfp8_supported:
+        pytest.skip(reason)
     N, K = NK
     _run_grouped_gemm_fp8_deterministic_test(
         B=B,
@@ -550,8 +552,9 @@ def test_grouped_gemm_fp8_blockwise(
 def test_grouped_gemm_fp8_mx_blockwise(B, M, NK, ori_dtype, format, trans_b, balance):
     """MXFP8 grouped GEMM fwd + dgrad + wgrad on the turbo backend."""
     N, K = NK
-    if get_device_compute_capability() != (9, 5):
-        pytest.skip("MXFP8 grouped GEMM requires gfx950 (MI350/MI355).")
+    mxfp8_supported, reason = check_mxfp8_support()
+    if not mxfp8_supported:
+        pytest.skip(reason)
     _run_grouped_gemm_fp8_test(
         B=B,
         M=M,

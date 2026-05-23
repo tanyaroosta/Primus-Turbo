@@ -41,11 +41,9 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
     const uint32_t warp_m  = tile.warp_m;
     const uint32_t warp_n  = tile.warp_n;
 
-    const AType *a_base_ptr = a_grp_ptr + (int64_t) pid_m * k;
-    const BType *b_base_ptr = b_grp_ptr + (int64_t) pid_n * k;
-    // Per-row stride of the PRESHUFFLED scale workspace; padded to 4.
-    const uint32_t scale_cols =
-        (((k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE) + 3) / 4 * 4;
+    const AType    *a_base_ptr   = a_grp_ptr + (int64_t) pid_m * k;
+    const BType    *b_base_ptr   = b_grp_ptr + (int64_t) pid_n * k;
+    const uint32_t  scale_cols   = (k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE;
     const uint32_t *a_s_base_ptr = a_s_grp_ptr + (int64_t) pid_m * scale_cols;
     const uint32_t *b_s_base_ptr = b_s_grp_ptr + (int64_t) pid_n * scale_cols;
 
@@ -427,11 +425,9 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4w
     GemmTile tile(threadIdx.x, 0, n, k);
     tile.reserve_pinned_regs();
 
-    // Padded to match preshuffle's packed-block output stride.
-    const uint32_t scale_cols =
-        (((k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE) + 3) / 4 * 4;
-    const int32_t tiles_per_group = grid_m * grid_n;
-    const int32_t total_tiles     = tiles_per_group * group_num;
+    const uint32_t scale_cols      = (k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE;
+    const int32_t  tiles_per_group = grid_m * grid_n;
+    const int32_t  total_tiles     = tiles_per_group * group_num;
     for (int32_t tile_id = (int32_t) blockIdx.x; tile_id < total_tiles;
          tile_id += (int32_t) gridDim.x) {
         const int32_t group_id = tile_id / tiles_per_group;

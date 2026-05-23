@@ -80,30 +80,24 @@ __global__ __launch_bounds__(BLOCK_THREADS, 4) void preshuffle_scale_16x4_dual_k
 static constexpr int PRESHUFFLE_BLOCK_THREADS = 256;
 static constexpr int PRESHUFFLE_CHUNK_COLS    = 256;
 
-// rows0 / rows1 are multiples of 16.  out_cols = round-up(in_cols, 4)
-// matches the packed 16x4-block layout consumed by the GEMM kernel.
+// rows0 / rows1 are multiples of 16.
 static inline void preshuffle_dual_launch(const uint8_t *in0, uint32_t *out0, int rows0,
                                           const uint8_t *in1, uint32_t *out1, int rows1, int cols,
                                           hipStream_t stream) {
-    const int grid     = (rows0 + rows1) / 16;
-    const int out_cols = (cols + 3) / 4 * 4;
+    const int grid = (rows0 + rows1) / 16;
     preshuffle_scale_16x4_dual_kernel<PRESHUFFLE_BLOCK_THREADS, PRESHUFFLE_CHUNK_COLS>
-        <<<grid, PRESHUFFLE_BLOCK_THREADS, 0, stream>>>(in0, out0, rows0, in1, out1, cols,
-                                                        out_cols);
+        <<<grid, PRESHUFFLE_BLOCK_THREADS, 0, stream>>>(in0, out0, rows0, in1, out1, cols, cols);
 }
 
 // ── Workspace size ──
-// Layout: [ A_scale_preshuf : total_M * scale_cols_pad * uint32 ]
-//         [ B_scale_preshuf : groups*N * scale_cols_pad * uint32 ]
-// scale_cols_pad = round-up(scale_cols, 4) to fit the packed 16x4 layout.
+// Layout: [ A_scale_preshuf : total_M * scale_cols * uint32 ]
+//         [ B_scale_preshuf : groups*N * scale_cols * uint32 ]
 size_t turbo_grouped_gemm_mxfp8_workspace_size(int32_t total_m, int32_t group_num, int32_t n,
                                                int32_t k) {
-    constexpr int32_t MX_BLOCK_SIZE  = 32;
-    const int32_t     scale_cols     = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
-    const int32_t     scale_cols_pad = (scale_cols + 3) / 4 * 4;
-    const size_t      a_scale_bytes  = (size_t) total_m * scale_cols_pad * sizeof(uint32_t);
-    const size_t      b_scale_bytes =
-        (size_t) group_num * (size_t) n * scale_cols_pad * sizeof(uint32_t);
+    constexpr int32_t MX_BLOCK_SIZE = 32;
+    const int32_t     scale_cols    = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
+    const size_t      a_scale_bytes = (size_t) total_m * scale_cols * sizeof(uint32_t);
+    const size_t b_scale_bytes = (size_t) group_num * (size_t) n * scale_cols * sizeof(uint32_t);
     return a_scale_bytes + b_scale_bytes;
 }
 
@@ -117,9 +111,7 @@ void turbo_grouped_gemm_mxfp8_impl(const TurboGroupedGemmMXFP8Params<AType, BTyp
     const int32_t     n             = params.n;
     const int32_t     k             = params.k;
     const int32_t     scale_cols    = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
-    // Padded to match preshuffle's packed-block output stride.
-    const int32_t scale_cols_pad = (scale_cols + 3) / 4 * 4;
-    const size_t  a_scale_bytes  = (size_t) total_m * scale_cols_pad * sizeof(uint32_t);
+    const size_t      a_scale_bytes = (size_t) total_m * scale_cols * sizeof(uint32_t);
 
     auto *a_scale_preshuf = reinterpret_cast<uint32_t *>(params.workspace);
     auto *b_scale_preshuf =

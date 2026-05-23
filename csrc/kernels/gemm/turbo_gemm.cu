@@ -13,10 +13,8 @@ namespace primus_turbo {
 size_t turbo_gemm_mxfp8_workspace_size(int32_t m, int32_t n, int32_t k) {
     constexpr int32_t MX_BLOCK_SIZE = 32;
     const int32_t     scale_cols    = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
-    // Round up to 4 to match preshuffle's packed (16-row × 4-col) stride.
-    const int32_t scale_cols_pad = (scale_cols + 3) / 4 * 4;
-    const size_t  a_scale_bytes  = (size_t) m * scale_cols_pad * sizeof(uint32_t);
-    const size_t  b_scale_bytes  = (size_t) n * scale_cols_pad * sizeof(uint32_t);
+    const size_t      a_scale_bytes = (size_t) m * scale_cols * sizeof(uint32_t);
+    const size_t      b_scale_bytes = (size_t) n * scale_cols * sizeof(uint32_t);
     return a_scale_bytes + b_scale_bytes;
 }
 
@@ -30,9 +28,7 @@ void turbo_gemm_mxfp8_impl(const AType *a_ptr, const BType *b_ptr,
                            hipStream_t stream) {
     constexpr int32_t MX_BLOCK_SIZE = 32;
     const int32_t     scale_cols    = (k + MX_BLOCK_SIZE - 1) / MX_BLOCK_SIZE;
-    // Padded to match preshuffle's packed-block output stride.
-    const int32_t scale_cols_pad = (scale_cols + 3) / 4 * 4;
-    const size_t  a_scale_bytes  = (size_t) m * scale_cols_pad * sizeof(uint32_t);
+    const size_t      a_scale_bytes = (size_t) m * scale_cols * sizeof(uint32_t);
 
     auto *a_scale_preshuf = reinterpret_cast<uint32_t *>(workspace);
     auto *b_scale_preshuf =

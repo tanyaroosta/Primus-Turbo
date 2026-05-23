@@ -50,66 +50,6 @@ def _ensure_contiguous_grad_out(grad_out: torch.Tensor) -> torch.Tensor:
     return grad_out if grad_out.is_contiguous() else grad_out.contiguous()
 
 
-def _turbo_grouped_gemm_mxfp8(
-    a_fp8,
-    b_fp8,
-    a_scales,
-    b_scales,
-    group_lens,
-    group_offs_in,
-    out_dtype,
-    *,
-    c_group_offs=None,
-    total_m_out=0,
-    grid_x_hint=0,
-):
-    """MX_BLOCKWISE NT grouped GEMM with optional fused unpad-on-store.
-
-    For per-group-padded inputs, pass ``group_offs_in =
-    group_offs_padded`` (input row offsets), ``c_group_offs =
-    group_offs`` (output row offsets in the original/unpadded layout),
-    and ``total_m_out = a.size(0)`` (original total_M).  When the
-    layout is identity (balanced + aligned) ``c_group_offs`` may be
-    left as ``None``.
-    """
-    return torch.ops.primus_turbo_cpp_extension.turbo_grouped_gemm_fp8(
-        a_fp8,
-        b_fp8,
-        a_scales,
-        b_scales,
-        group_lens,
-        group_offs_in,
-        c_group_offs,
-        int(total_m_out),
-        False,
-        True,
-        out_dtype,
-        "MX_BLOCKWISE",
-        int(grid_x_hint),
-    )
-
-
-def _turbo_grouped_gemm_variable_k_mxfp8(
-    lhs_fp8,
-    lhs_scales,
-    rhs_fp8,
-    rhs_scales,
-    group_lens,
-    group_offs,
-    out_dtype,
-):
-    return torch.ops.primus_turbo_cpp_extension.turbo_grouped_gemm_variable_k_fp8(
-        lhs_fp8,
-        lhs_scales,
-        rhs_fp8,
-        rhs_scales,
-        group_lens,
-        group_offs,
-        out_dtype,
-        "MX_BLOCKWISE",
-    )
-
-
 class FP8GroupedGemmBlockFunc(torch.autograd.Function):
 
     @staticmethod
@@ -505,16 +445,21 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
         # output is written directly to the unpadded (total_M, N) buffer
         # via ``c_group_offs``.  When balanced + aligned the two layouts
         # match and the write is a pure contiguous store.
-        out = _turbo_grouped_gemm_mxfp8(
+        out = grouped_gemm_fp8_impl(
             a_fp8_row,
             b_fp8_row,
             a_scale_inv_row,
             b_scale_inv_row,
             group_lens,
             group_offs_padded,
-            out_dtype,
+            trans_a=False,
+            trans_b=True,
+            out_dtype=out_dtype,
+            granularity=ScalingGranularity.MX_BLOCKWISE.value,
+            num_cu=num_cu,
+            default_backend=BackendType.TURBO.value,
             c_group_offs=group_offs,
-            total_m_out=a.size(0),
+            total_m_out=int(a.size(0)),
             grid_x_hint=grid_x_hint,
         )
 
@@ -564,30 +509,41 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
         )
 
         # dgrad: store-side unpad fused like fwd.
-        grad_a = _turbo_grouped_gemm_mxfp8(
+        grad_a = grouped_gemm_fp8_impl(
             grad_out_fp8_row,
             b_fp8_col,
             grad_out_scale_inv_row,
             b_scale_inv_col,
             group_lens,
             group_offs_padded,
-            ctx.out_dtype,
+            trans_a=False,
+            trans_b=True,
+            out_dtype=ctx.out_dtype,
+            granularity=ScalingGranularity.MX_BLOCKWISE.value,
+            num_cu=ctx.num_cu,
+            default_backend=BackendType.TURBO.value,
             c_group_offs=group_offs,
-            total_m_out=grad_out.size(0),
+            total_m_out=int(grad_out.size(0)),
             grid_x_hint=ctx.grid_x_hint,
         )
 
         # wgrad: dB = dC^T @ A via fixed-NT variable-K turbo.  Operates
         # on the padded layout end-to-end (output is (G, N, K), no row
         # compression needed).
-        grad_b = _turbo_grouped_gemm_variable_k_mxfp8(
+        grad_b = grouped_gemm_fp8_variable_k_impl(
             grad_out_t_fp8,
-            grad_out_t_scale_inv,
             a_fp8_col,
+            grad_out_t_scale_inv,
             a_scale_inv_col,
             group_lens_padded,
             group_offs_padded,
-            ctx.out_dtype,
+            trans_a=False,
+            trans_b=False,
+            trans_c=False,
+            out_dtype=ctx.out_dtype,
+            granularity=ScalingGranularity.MX_BLOCKWISE.value,
+            num_cu=ctx.num_cu,
+            default_backend=BackendType.TURBO.value,
         )
 
         # Transpose back to (G, K, N) when the user originally supplied

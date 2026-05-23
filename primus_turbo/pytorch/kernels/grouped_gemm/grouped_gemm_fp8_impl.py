@@ -222,6 +222,7 @@ class GroupedGEMMFP8HipblasltBackend(KernelBackend):
         granularity: ScalingGranularity,
         num_cu: int | None,
         maybe_pre_sync: bool = False,
+        **kwargs,
     ):
         return torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm_fp8(
             a,
@@ -283,6 +284,7 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
         granularity: ScalingGranularity,
         num_cu: int | None,
         maybe_pre_sync: bool = False,
+        **kwargs,
     ):
         if trans_c:
             lhs, rhs = b, a
@@ -443,6 +445,9 @@ class GroupedGEMMFP8TurboBackend(KernelBackend):
         out_dtype: torch.dtype,
         granularity: ScalingGranularity,
         num_cu: int | None,
+        c_group_offs: torch.Tensor | None = None,
+        total_m_out: int = 0,
+        grid_x_hint: int = 0,
         **kwargs,
     ):
         return torch.ops.primus_turbo_cpp_extension.turbo_grouped_gemm_fp8(
@@ -452,12 +457,13 @@ class GroupedGEMMFP8TurboBackend(KernelBackend):
             b_scales,
             group_lens,
             group_offs,
-            None,
-            0,
+            c_group_offs,
+            int(total_m_out),
             trans_a,
             trans_b,
             out_dtype,
             granularity.name,
+            int(grid_x_hint),
         )
 
 
@@ -619,12 +625,14 @@ class GroupedGEMMFP8VariableKTurboBackend(KernelBackend):
         supported &= (a.dtype, b.dtype, out_dtype) in GroupedGEMMFP8VariableKTurboBackend.SUPPORTED_DTYPES
         supported &= granularity in GroupedGEMMFP8VariableKTurboBackend.SUPPORTED_GRANULARITIES
         supported &= not trans_a and not trans_b and not trans_c
-        # MFMA tile = 16x16; output axes (N_fwd, K_fwd) must clear that.
+        # MX wgrad inputs are col-quant tensors; variable-M reduction dim
+        # is the last axis on both. a=(N_fwd, M_padded), b=(K_fwd, M_padded);
+        # output (G, N_fwd, K_fwd) — output axes must clear the 16x16 MFMA.
         if a.dim() == 2 and b.dim() == 2:
             n_fwd = a.shape[0]
-            k_fwd = b.shape[1]
+            k_fwd = b.shape[0]
             supported &= n_fwd % 16 == 0 and k_fwd % 16 == 0
-            supported &= a.shape[1] == b.shape[0]
+            supported &= a.shape[1] == b.shape[1]
         return supported
 
     @staticmethod
@@ -708,6 +716,9 @@ def grouped_gemm_fp8_impl(
     num_cu: int | None,
     default_backend: int,
     maybe_pre_sync: bool = False,
+    c_group_offs: torch.Tensor | None = None,
+    total_m_out: int = 0,
+    grid_x_hint: int = 0,
 ) -> torch.Tensor:
     default_backend_enum = BackendType(default_backend)
     user_backend_enum = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
@@ -726,6 +737,9 @@ def grouped_gemm_fp8_impl(
         granularity=granularity_enum,
         num_cu=num_cu,
         maybe_pre_sync=maybe_pre_sync,
+        c_group_offs=c_group_offs,
+        total_m_out=total_m_out,
+        grid_x_hint=grid_x_hint,
     )
 
     return GroupedGEMMFP8KernelDispatcher.dispatch(default_backend_enum, user_backend_enum, **kwargs)
@@ -793,6 +807,9 @@ def grouped_gemm_fp8_impl_meta(
     num_cu: int | None,
     default_backend: int,
     maybe_pre_sync: bool = False,
+    c_group_offs: torch.Tensor | None = None,
+    total_m_out: int = 0,
+    grid_x_hint: int = 0,
 ) -> torch.Tensor:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"
     assert b.dim() == 3, f"b must be 3D, got {b.shape}"
@@ -805,6 +822,8 @@ def grouped_gemm_fp8_impl_meta(
     assert trans_a == False, "Only trans_a=False is supported."
 
     m = a.shape[1] if trans_a else a.shape[0]
+    if total_m_out > 0:
+        m = total_m_out
     n = b.shape[-2] if trans_b else b.shape[-1]
     return torch.empty((m, n), device=a.device, dtype=out_dtype)
 

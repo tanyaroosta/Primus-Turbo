@@ -282,21 +282,6 @@ public:
         c_out[3][3]     = read_agpr<float32x4, B + 60>();
     }
 
-    // float -> CType conversion.  Default invokes CType's float ctor; for
-    // hip_bfloat16 the default ctor uses software round-to-nearest-even
-    // (branches over the SCC) which the compiler spills to lane storage.
-    // Specialize to a single-shot truncation: matches v_cvt_f32_bf16 truncate
-    // mode, sub-LSB difference vs round-to-even on the GEMM accumulator.
-    __device__ __forceinline__ static CType float_to_ctype(float f) {
-        if constexpr (std::is_same_v<CType, dtype::bfloat16>) {
-            CType r;
-            r.data = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, f) >> 16);
-            return r;
-        } else {
-            return CType(f);
-        }
-    }
-
     __device__ __forceinline__ void store_c_subtile(CType *c_stg_base_ptr, const int32_t n,
                                                     float32x4 (&c_frags)[4][4],
                                                     uint32_t (&c_stg_offsets)[4],
@@ -312,7 +297,7 @@ public:
                     int32_t row = tr * MFMA_SIZE_M + lane_id / 16 * 4 + i;
                     int32_t col = tc * MFMA_SIZE_N + lane_id % 16;
                     if (row < valid_rows && col < valid_cols)
-                        c_stg_ptr[c_stg_offsets[i]] = float_to_ctype(c_frags[tr][tc][i]);
+                        c_stg_ptr[c_stg_offsets[i]] = CType(c_frags[tr][tc][i]);
                 }
             }
         }
@@ -545,12 +530,9 @@ __global__ __launch_bounds__(256, 1) void turbo_gemm_mxfp8_256x256x128_16x16x128
     if (pid_m >= (int32_t) m || pid_n >= (int32_t) n)
         return;
 
-    const AType *a_base_ptr = a_ptr + (int64_t) pid_m * k;
-    const BType *b_base_ptr = b_ptr + (int64_t) pid_n * k;
-    // Per-row stride of the PRESHUFFLED scale workspace; padded to a
-    // multiple of 4 to match preshuffle's packed (16-row × 4-col) layout.
-    const uint32_t scale_cols =
-        (((k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE) + 3) / 4 * 4;
+    const AType    *a_base_ptr   = a_ptr + (int64_t) pid_m * k;
+    const BType    *b_base_ptr   = b_ptr + (int64_t) pid_n * k;
+    const uint32_t  scale_cols   = (k + GemmTile::MX_BLOCK_SIZE - 1) / GemmTile::MX_BLOCK_SIZE;
     const uint32_t *a_s_base_ptr = a_s_ptr + (int64_t) pid_m * scale_cols;
     const uint32_t *b_s_base_ptr = b_s_ptr + (int64_t) pid_n * scale_cols;
 
@@ -891,12 +873,9 @@ __global__ void preshuffle_scale_16x4_kernel(const InT *in_scale_ptr, OutT *out_
     const int BLOCK_SIZE_COL = 4;
     const int tid            = threadIdx.x;
     const int bid            = blockIdx.x;
-    // Output stride padded so a trailing partial col-block (cols % 4 != 0)
-    // stays in this bid's region; workspace must size to match.
-    const int cols_pad = (cols + BLOCK_SIZE_COL - 1) / BLOCK_SIZE_COL * BLOCK_SIZE_COL;
 
     in_scale_ptr  = in_scale_ptr + bid * BLOCK_SIZE_ROW * cols;
-    out_scale_ptr = out_scale_ptr + bid * BLOCK_SIZE_ROW * cols_pad;
+    out_scale_ptr = out_scale_ptr + bid * BLOCK_SIZE_ROW * cols;
 
     const int full_blocks = cols / BLOCK_SIZE_COL;
     for (int i = 0; i < full_blocks; ++i) {
@@ -904,15 +883,6 @@ __global__ void preshuffle_scale_16x4_kernel(const InT *in_scale_ptr, OutT *out_
         out_scale_ptr[tid] = val;
         in_scale_ptr += 4;
         out_scale_ptr += BLOCK_SIZE_ROW * BLOCK_SIZE_COL;
-    }
-    // Trailing partial col-block: write real cols, zero-pad the missing
-    // (4 - rem) slots so MFMA sees scale=0 there.
-    const int rem = cols - full_blocks * BLOCK_SIZE_COL;
-    if (rem > 0) {
-        const int row = tid % 16;
-        const int col = tid / 16;
-        out_scale_ptr[tid] =
-            (col < rem) ? static_cast<OutT>(in_scale_ptr[row * cols + col]) : OutT(0);
     }
 }
 
