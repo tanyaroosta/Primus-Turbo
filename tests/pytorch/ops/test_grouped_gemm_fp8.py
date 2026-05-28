@@ -251,6 +251,12 @@ def _run_grouped_gemm_fp8_deterministic_test(
         config = Float8QuantConfig(format=format, granularity=granularity, block_size=block_size)
 
     def _run_once():
+        # Prevent buffer-alias race across pytest cases: the caching allocator
+        # can hand a fresh tensor the same physical GPU memory still being
+        # written by a pending op from a previous test case.  Force full sync
+        # + cache release so each _run_once gets clean memory.
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         a = a0.detach().clone().requires_grad_(True)
         b = b0.detach().clone().requires_grad_(True)
         out = grouped_gemm_fp8(a, b, group_lens, trans_b=trans_b, config=config)

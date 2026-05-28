@@ -145,6 +145,11 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_wgrad_compute_tile(
 
     tile.zero_c_agpr();
     wait_vmcnt<0>();
+    // Drain in-flight buffer_load_lds LDS-write half.  `wait_vmcnt<0>` above
+    // only waits the GMEM-fetch half.  `__threadfence()` lowers to
+    // `buffer_wbl2 sc1 + buffer_inv sc1` which forces HW to drain the
+    // LDS-write half before retire.
+    __threadfence();
     __builtin_amdgcn_s_barrier();
 
     uint32_t cur  = 0;
@@ -329,13 +334,8 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_wgrad_compute_tile(
             b_smem_tile[next][warp_n].u32_ptr(), lds_offsets, b_s_smem_tile[next][warp_n].u32_ptr(),
             scale_lds_offset);
 
-        // Single-GEMM-style split drain: keep the last 6 buffer_load_lds
-        // in flight so Phase 3+4 mfma_lds overlap with the trailing GMEM→LDS
-        // DMAs.  Counter-intuitively, the matching mid-Epi2 `wait_vmcnt<0>`
-        // also lowers race rate from ~0.3% to ~0.004% (closer to fwd) by
-        // giving the LDS-write commits an extra sync point before Phase 3
-        // reads `next`.  Trades a ~2-3% slowdown on K=2048 wgrad for race
-        // parity with fwd / single-GEMM.
+        // Split drain: keep last 6 buffer_load_lds in flight so Epi2 Phase 3+4
+        // overlap the trailing GMEM→LDS DMAs (matching wait_vmcnt<0> is mid-Epi2).
         wait_vmcnt<6>();
         __builtin_amdgcn_s_barrier();
         cur ^= 1;
@@ -356,6 +356,7 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_wgrad_compute_tile(
             a_smem_tile[cur][warp_m + 2].u32_ptr(), lds_offsets,
             a_s_smem_tile[cur][warp_m + 2].u32_ptr(), scale_lds_offset);
 
+        // Matches Epi1's split drain — finishes draining the deferred 6 LDGs.
         wait_vmcnt<0>();
         __builtin_amdgcn_s_barrier();
 

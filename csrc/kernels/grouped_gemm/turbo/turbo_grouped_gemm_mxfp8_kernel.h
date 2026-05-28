@@ -96,6 +96,11 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
 
     tile.zero_c_agpr();
     wait_vmcnt<0>();
+    // Drain in-flight buffer_load_lds LDS-write half.  `wait_vmcnt<0>` above
+    // only waits the GMEM-fetch half.  `__threadfence()` lowers to
+    // `buffer_wbl2 sc1 + buffer_inv sc1` which forces HW to drain the
+    // LDS-write half before retire.
+    __threadfence();
     __builtin_amdgcn_s_barrier();
 
     uint32_t       cur     = 0;
@@ -224,10 +229,7 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
                 base_scale_soff[1] + next_scale_off);
         }
 
-        // End-of-K-iter drain.  `<12>` is the empirically loosest safe
-        // value; `<16>` raced 100/100 on stress.  Phase 1 of the next
-        // K-iter reads cur[warp_n+2] (formerly next[2,3]), a different
-        // sub-array from Phase 3+4's writes to next[0,1].
+        // End-of-K-iter drain. `<12>` is empirically the loosest safe value (`<16>` races).
         wait_vmcnt<12>();
         __builtin_amdgcn_s_barrier();
         cur ^= 1;
@@ -281,12 +283,8 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
             b_smem_tile[next][warp_n].u32_ptr(), lds_offsets, b_s_smem_tile[next][warp_n].u32_ptr(),
             scale_lds_offset);
 
-        // Single-GEMM-style split drain: keep the last 6 buffer_load_lds
-        // (B1 ph2's tail + A1 ph3's tail) in flight so Phase 3+4 mfma_lds
-        // overlap with the trailing GMEM→LDS DMAs; the matching
-        // `wait_vmcnt<0>` lives mid-Epi2 (after its Phase 2).  This trades
-        // bit-exact determinism for a measurable speedup, matching the
-        // single-GEMM kernel's race profile.
+        // Split drain: keep last 6 buffer_load_lds in flight so Epi2 Phase 3+4
+        // overlap the trailing GMEM→LDS DMAs (matching wait_vmcnt<0> is mid-Epi2).
         wait_vmcnt<6>();
         __builtin_amdgcn_s_barrier();
         cur ^= 1;
@@ -307,6 +305,7 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_compute_tile(
             a_smem_tile[cur][warp_m + 2].u32_ptr(), lds_offsets,
             a_s_smem_tile[cur][warp_m + 2].u32_ptr(), scale_lds_offset);
 
+        // Matches Epi1's split drain — finishes draining the deferred 6 LDGs.
         wait_vmcnt<0>();
         __builtin_amdgcn_s_barrier();
 
