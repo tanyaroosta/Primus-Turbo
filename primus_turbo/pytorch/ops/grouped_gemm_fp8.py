@@ -752,6 +752,6 @@ def grouped_gemm_fp8(
         # behaviour in ``FP8GroupedGemmBlockFunc.forward``.
         return FP8GroupedGemmBlockFunc.apply(a, b, group_lens, group_offs, trans_b, out_dtype, config, num_cu)
     elif config.granularity == ScalingGranularity.MX_BLOCKWISE:
-        return GroupedGemmFP8MXFunc.apply(*args)
+        return GroupedGemmFP8MXFunc.apply(a, b, group_lens, group_offs, trans_b, config, num_cu)
     else:
         raise ValueError(f"Unsupported FP8 ScalingGranularity: {config.granularity}")
