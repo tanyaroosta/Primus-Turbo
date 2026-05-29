@@ -48,44 +48,50 @@ at::Tensor dequantize_fp8_tensorwise(const at::Tensor input, const at::Tensor sc
 at::Tensor dequantize_fp8_tensorwise_meta(const at::Tensor input, const at::Tensor scale_inv,
                                           const at::ScalarType dest_dtype);
 
-std::vector<at::Tensor>
-quantize_mxfp4_dual(const at::Tensor input, const at::ScalarType dest_dtype,
-                    const bool rowwise_use_2d_block, const bool rowwise_use_sr,
-                    const bool rowwise_use_rht, const bool colwise_use_2d_block,
-                    const bool colwise_use_sr, const bool colwise_use_rht,
-                    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
-                    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false);
+std::vector<at::Tensor> quantize_mxfp4_dual(
+    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t padding_align_size,
+    const bool rowwise_use_2d_block, const bool rowwise_use_sr, const bool rowwise_use_rht,
+    const bool colwise_use_2d_block, const bool colwise_use_sr, const bool colwise_use_rht,
+    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
+    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false);
+
+at::Tensor dequantize_fp8_rowwise(const at::Tensor input, const at::Tensor scale_inv,
+                                  const int64_t axis, const at::ScalarType dest_dtype);
+
+at::Tensor dequantize_fp8_rowwise_meta(const at::Tensor input, const at::Tensor scale_inv,
+                                       const int64_t axis, const at::ScalarType dest_dtype);
 
 std::vector<at::Tensor> quantize_mxfp4_dual_meta(
-    const at::Tensor input, const at::ScalarType dest_dtype, const bool rowwise_use_2d_block,
-    const bool rowwise_use_sr, const bool rowwise_use_rht, const bool colwise_use_2d_block,
-    const bool colwise_use_sr, const bool colwise_use_rht, const bool shuffle_rowwise_scale = false,
-    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
-    const bool shuffle_colwise = false);
+    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t padding_align_size,
+    const bool rowwise_use_2d_block, const bool rowwise_use_sr, const bool rowwise_use_rht,
+    const bool colwise_use_2d_block, const bool colwise_use_sr, const bool colwise_use_rht,
+    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
+    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false);
 
 std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,
-                                       const int64_t axis, const bool use_2d_block,
-                                       const bool use_sr, const bool use_rht,
-                                       const bool shuffle_scale = false,
-                                       const bool shuffle_out   = false);
+                                       const int64_t axis, const int64_t padding_align_size,
+                                       const bool use_2d_block, const bool use_sr,
+                                       const bool use_rht, const bool shuffle_scale = false,
+                                       const bool shuffle_out = false);
 
 std::vector<at::Tensor> quantize_mxfp4_meta(const at::Tensor input, const at::ScalarType dest_dtype,
-                                            const int64_t axis, const bool use_2d_block,
-                                            const bool use_sr, const bool use_rht,
-                                            const bool shuffle_scale = false,
-                                            const bool shuffle_out   = false);
+                                            const int64_t axis, const int64_t padding_align_size,
+                                            const bool use_2d_block, const bool use_sr,
+                                            const bool use_rht, const bool shuffle_scale = false,
+                                            const bool shuffle_out = false);
 
 std::vector<at::Tensor>
 quantize_mxfp8_dual(const at::Tensor input, const at::ScalarType dest_dtype,
-                    const bool rowwise_use_2d_block, const bool colwise_use_2d_block,
-                    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
-                    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false);
+                    const int64_t padding_align_size, const bool rowwise_use_2d_block,
+                    const bool colwise_use_2d_block, const bool shuffle_rowwise_scale = false,
+                    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
+                    const bool shuffle_colwise = false);
 
 std::vector<at::Tensor> quantize_mxfp8_dual_meta(
-    const at::Tensor input, const at::ScalarType dest_dtype, const bool rowwise_use_2d_block,
-    const bool colwise_use_2d_block, const bool shuffle_rowwise_scale = false,
-    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
-    const bool shuffle_colwise = false);
+    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t padding_align_size,
+    const bool rowwise_use_2d_block, const bool colwise_use_2d_block,
+    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
+    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false);
 
 std::vector<at::Tensor> quantize_mxfp8_dual_grouped(
     const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
@@ -112,12 +118,13 @@ std::vector<at::Tensor> quantize_mxfp8_dual_perg_meta(const at::Tensor     input
                                                       const bool           colwise_use_2d_block);
 
 std::vector<at::Tensor> quantize_mxfp8(const at::Tensor input, const at::ScalarType dest_dtype,
-                                       const int64_t axis, const bool use_2d_block,
-                                       const bool shuffle_scale = false,
-                                       const bool shuffle_out   = false);
+                                       const int64_t axis, const int64_t padding_align_size,
+                                       const bool use_2d_block, const bool shuffle_scale = false,
+                                       const bool shuffle_out = false);
 
 std::vector<at::Tensor> quantize_mxfp8_meta(const at::Tensor input, const at::ScalarType dest_dtype,
-                                            const int64_t axis, const bool use_2d_block,
+                                            const int64_t axis, const int64_t padding_align_size,
+                                            const bool use_2d_block,
                                             const bool shuffle_scale = false,
                                             const bool shuffle_out   = false);
 
@@ -176,20 +183,6 @@ at::Tensor turbo_gemm_fp8(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B, at:
 at::Tensor turbo_gemm_fp8_meta(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B,
                                at::Tensor scaleB_inv, const at::ScalarType out_dtype, bool transA,
                                bool transB, bool transC, const std::string &granularity);
-
-//==================================================================
-//  Normalization
-//==================================================================
-
-at::Tensor rmsnorm_fwd(const at::Tensor &input, const at::Tensor &gamma, const double eps);
-
-at::Tensor rmsnorm_fwd_meta(const at::Tensor &input, const at::Tensor &gamma, const double eps);
-
-std::vector<at::Tensor> rmsnorm_bwd(const at::Tensor &input, const at::Tensor &gamma,
-                                    const at::Tensor &grad_output, const double eps);
-
-std::vector<at::Tensor> rmsnorm_bwd_meta(const at::Tensor &input, const at::Tensor &gamma,
-                                         const at::Tensor &grad_output, const double eps);
 
 //==================================================================
 //  Grouped GEMM
@@ -287,6 +280,46 @@ at::Tensor turbo_grouped_gemm_variable_k_fp8_meta(at::Tensor &lhs, at::Tensor &l
 at::Tensor grouped_gemm_compute_offs(at::Tensor &group_lens);
 
 at::Tensor grouped_gemm_compute_offs_meta(at::Tensor &group_lens);
+
+//==================================================================
+//  Permute (MoE token (un)permute)
+//==================================================================
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+permute_preprocessing(at::Tensor expert_map, int64_t num_local_experts, int64_t num_topk,
+                      int64_t pad_multiple, int64_t num_permuted_tokens, int64_t probs_topk_stride);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+permute_preprocessing_meta(at::Tensor expert_map, int64_t num_local_experts, int64_t num_topk,
+                           int64_t pad_multiple, int64_t num_permuted_tokens,
+                           int64_t probs_topk_stride);
+
+void permute(at::Tensor tokens, at::Tensor output_tokens, c10::optional<at::Tensor> scaling_factor,
+             c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
+             c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
+             at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+             int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token, bool use_fp8,
+             bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
+
+void permute_meta(at::Tensor tokens, at::Tensor output_tokens,
+                  c10::optional<at::Tensor> scaling_factor,
+                  c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
+                  c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
+                  at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+                  int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token,
+                  bool use_fp8, bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
+
+void unpermute(at::Tensor permuted_tokens, at::Tensor output_tokens,
+               c10::optional<at::Tensor> permuted_probs, c10::optional<at::Tensor> output_probs,
+               at::Tensor row_id_map, at::Tensor num_dispatched_tokens_tensor,
+               int64_t num_local_experts, int64_t hidden_size, bool with_probs,
+               int64_t probs_stride);
+
+void unpermute_meta(at::Tensor permuted_tokens, at::Tensor output_tokens,
+                    c10::optional<at::Tensor> permuted_probs,
+                    c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
+                    at::Tensor num_dispatched_tokens_tensor, int64_t num_local_experts,
+                    int64_t hidden_size, bool with_probs, int64_t probs_stride);
 
 //==================================================================
 //  Runtime

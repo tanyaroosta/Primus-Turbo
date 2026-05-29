@@ -35,19 +35,24 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
 
     m.def("dequantize_fp8_tensorwise(Tensor input, Tensor scale_inv, ScalarType dest_dtype) -> "
           "Tensor");
+    m.def("dequantize_fp8_rowwise(Tensor input, Tensor scale_inv, int axis, "
+          "ScalarType dest_dtype) -> Tensor");
 
     // ********* MXFP4 Quantization *********
     m.def("quantize_mxfp4_dual(Tensor input, ScalarType dest_dtype, "
+          "int padding_align_size, "
           "bool rowwise_use_2d_block, bool rowwise_use_sr, bool rowwise_use_rht, "
           "bool colwise_use_2d_block, bool colwise_use_sr, bool colwise_use_rht, "
           "bool shuffle_rowwise_scale=False, bool shuffle_rowwise=False, "
           "bool shuffle_colwise_scale=False, bool shuffle_colwise=False) -> Tensor[]");
     m.def("quantize_mxfp4(Tensor input, ScalarType dest_dtype, int axis, "
+          "int padding_align_size, "
           "bool use_2d_block, bool use_sr, bool use_rht, "
           "bool shuffle_scale=False, bool shuffle_out=False) -> Tensor[]");
 
     // ********* MXFP8 Quantization *********
     m.def("quantize_mxfp8_dual(Tensor input, ScalarType dest_dtype, "
+          "int padding_align_size, "
           "bool rowwise_use_2d_block, bool colwise_use_2d_block, "
           "bool shuffle_rowwise_scale=False, bool shuffle_rowwise=False, "
           "bool shuffle_colwise_scale=False, bool shuffle_colwise=False) -> Tensor[]");
@@ -57,6 +62,7 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "bool shuffle_rowwise_scale=False, bool shuffle_rowwise=False, "
           "bool shuffle_colwise_scale=False, bool shuffle_colwise=False) -> Tensor[]");
     m.def("quantize_mxfp8(Tensor input, ScalarType dest_dtype, int axis, "
+          "int padding_align_size, "
           "bool use_2d_block, bool shuffle_scale=False, bool shuffle_out=False) -> Tensor[]");
     m.def("quantize_mxfp8_dual_perg(Tensor input, ScalarType dest_dtype, "
           "bool rowwise_use_2d_block, bool colwise_use_2d_block) -> Tensor[]");
@@ -65,9 +71,20 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     m.def("shuffle_scale(Tensor scale, int[] layout) -> Tensor");
     m.def("shuffle_weight(Tensor weight, int[] layout) -> Tensor");
 
-    // ********* RMSNorm *********
-    m.def("rmsnorm_fwd(Tensor input, Tensor gamma, float eps) -> Tensor");
-    m.def("rmsnorm_bwd(Tensor input, Tensor gamma, Tensor grad_out, float eps) -> Tensor[]");
+    // ********* Permute (MoE token (un)permute) *********
+    m.def("permute_preprocessing(Tensor expert_map, int num_local_experts, int num_topk, "
+          "int pad_multiple, int num_permuted_tokens, int probs_topk_stride=0) "
+          "-> (Tensor, Tensor, Tensor, Tensor)");
+    m.def("permute(Tensor tokens, Tensor output_tokens, Tensor? scaling_factor, "
+          "Tensor? output_scaling_factor, Tensor? probs, Tensor? output_probs, "
+          "Tensor row_id_map, Tensor num_dispatched_token_tensor, "
+          "int pad_multiple, int num_local_experts, int hidden_size, int scales_per_token, "
+          "bool use_fp8, bool with_probs, int num_permuted_token, "
+          "int probs_stride=0) -> ()");
+    m.def("unpermute(Tensor permuted_tokens, Tensor output_tokens, "
+          "Tensor? permuted_probs, Tensor? output_probs, Tensor row_id_map, "
+          "Tensor num_dispatched_tokens_tensor, int num_local_experts, int hidden_size, "
+          "bool with_probs, int probs_stride=0) -> ()");
 
     // ********* Grouped Gemm *********
     m.def("ck_grouped_gemm(Tensor a, Tensor b, Tensor group_lens, Tensor group_offs, bool transA, "
@@ -106,6 +123,7 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
     m.impl("quantize_fp8_tensorwise", quantize_fp8_tensorwise);
     m.impl("dequantize_fp8_tensorwise", dequantize_fp8_tensorwise);
     m.impl("quantize_fp8_rowwise", quantize_fp8_rowwise);
+    m.impl("dequantize_fp8_rowwise", dequantize_fp8_rowwise);
 
     // ********* MXFP4 Quantization *********
     m.impl("quantize_mxfp4_dual", quantize_mxfp4_dual);
@@ -121,9 +139,10 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
     m.impl("shuffle_scale", shuffle_scale_impl);
     m.impl("shuffle_weight", shuffle_weight_impl);
 
-    // ********* RMSNorm *********
-    m.impl("rmsnorm_fwd", rmsnorm_fwd);
-    m.impl("rmsnorm_bwd", rmsnorm_bwd);
+    // ********* Permute *********
+    m.impl("permute_preprocessing", permute_preprocessing);
+    m.impl("permute", permute);
+    m.impl("unpermute", unpermute);
 
     // ********* Grouped Gemm *********
     m.impl("ck_grouped_gemm", ck_grouped_gemm);
@@ -148,6 +167,7 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
     m.impl("quantize_fp8_tensorwise", quantize_fp8_tensorwise_meta);
     m.impl("dequantize_fp8_tensorwise", dequantize_fp8_tensorwise_meta);
     m.impl("quantize_fp8_rowwise", quantize_fp8_rowwise_meta);
+    m.impl("dequantize_fp8_rowwise", dequantize_fp8_rowwise_meta);
 
     // ********* MXFP4 Quantization *********
     m.impl("quantize_mxfp4_dual", quantize_mxfp4_dual_meta);
@@ -163,9 +183,10 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
     m.impl("shuffle_scale", shuffle_scale_impl_meta);
     m.impl("shuffle_weight", shuffle_weight_impl_meta);
 
-    // ********* RMSNorm *********
-    m.impl("rmsnorm_fwd", rmsnorm_fwd_meta);
-    m.impl("rmsnorm_bwd", rmsnorm_bwd_meta);
+    // ********* Permute *********
+    m.impl("permute_preprocessing", permute_preprocessing_meta);
+    m.impl("permute", permute_meta);
+    m.impl("unpermute", unpermute_meta);
 
     // ********* Grouped Gemm *********
     m.impl("ck_grouped_gemm", ck_grouped_gemm_meta);

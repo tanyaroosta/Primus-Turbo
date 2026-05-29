@@ -11,11 +11,16 @@ import triton
 from torch.library import triton_op, wrap_triton
 
 from primus_turbo.pytorch.core.low_precision import (
+    MXFP4_BLOCK_SIZE,
+    MXFP4_PADDING_ALIGN_SIZE,
+    MXFP8_BLOCK_SIZE,
+    MXFP8_PADDING_ALIGN_SIZE,
     ScalingRecipe,
     check_mxfp4_support,
     check_mxfp8_support,
 )
 from primus_turbo.triton.quantization.quant_blockwise import (
+    quant_fp8_blockwise_dual_kernel,
     quant_fp8_blockwise_for_weight_kernel,
     quant_fp8_blockwise_kernel,
     quant_fp8_blockwise_segment_m_kernel,
@@ -29,24 +34,24 @@ def ceil_div(a, b):
 
 
 def quantize_fp8_tensorwise_impl(
-    x: torch.Tensor, out_dtype: torch.dtype, scale: Optional[torch.Tensor] = None
+    x: torch.Tensor, out_dtype: torch.dtype
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize FP8 Tensor-Wise
     """
-    x_fp8, scale_inv = torch.ops.primus_turbo_cpp_extension.quantize_fp8_tensorwise(x, out_dtype, scale)
+    x_fp8, scale_inv = torch.ops.primus_turbo_cpp_extension.quantize_fp8_tensorwise(x, out_dtype, None)
     return x_fp8, scale_inv
 
 
 def quantize_fp8_rowwise_impl(
-    x: torch.Tensor, out_dtype: torch.dtype, axis: int, scale: Optional[torch.Tensor] = None
+    x: torch.Tensor, out_dtype: torch.dtype, axis: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize FP8 Row-Wise
     """
-    if not x.is_contiguous():
-        x = x.contiguous()
-    x_fp8, scale_inv = torch.ops.primus_turbo_cpp_extension.quantize_fp8_rowwise(x, out_dtype, axis, scale)
+    assert x.is_contiguous(), "The x tensor must be contiguous."
+    x_fp8, scale_inv = torch.ops.primus_turbo_cpp_extension.quantize_fp8_rowwise(x, out_dtype, axis, None)
+
     return x_fp8, scale_inv
 
 
@@ -61,7 +66,10 @@ def dequantize_fp8_rowwise_impl(x: torch.Tensor, out_dtype: torch.dtype, axis: i
     """
     DeQuantize FP8 Row-Wise
     """
-    raise NotImplementedError(f"Un-impl")
+    assert x.is_contiguous(), "The x tensor must be contiguous."
+    assert scale_inv.is_contiguous(), "The scale_inv tensor must be contiguous."
+
+    return torch.ops.primus_turbo_cpp_extension.dequantize_fp8_rowwise(x, scale_inv, axis, out_dtype)
 
 
 @torch.library.custom_op("primus_turbo::quant_fp8_blockwise_impl", mutates_args=())
@@ -93,9 +101,9 @@ def quant_fp8_blockwise_impl(
 
     M, N = x.shape
 
-    x_fp8 = torch.zeros((M, N), dtype=dtype, device=x.device)
+    x_fp8 = torch.empty((M, N), dtype=dtype, device=x.device)
     scales_shape = (M, triton.cdiv(N, block_size)) if axis == 1 else (triton.cdiv(M, block_size), N)
-    x_scales = torch.zeros(scales_shape, dtype=torch.float32, device=x.device)
+    x_scales = torch.empty(scales_shape, dtype=torch.float32, device=x.device)
 
     grid = (triton.cdiv(M, block_size), triton.cdiv(N, block_size))
     quant_fp8_blockwise_kernel[grid](
@@ -127,6 +135,71 @@ def quant_fp8_blockwise_impl_meta(
     scales_shape = (M, triton.cdiv(N, block_size)) if axis == 1 else (triton.cdiv(M, block_size), N)
     x_scales = torch.empty(scales_shape, dtype=torch.float32, device=x.device)
     return x_fp8, x_scales
+
+
+@torch.library.custom_op("primus_turbo::quant_fp8_blockwise_dual_impl", mutates_args=())
+def quant_fp8_blockwise_dual_impl(
+    x: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor in both blockwise row and column modes in one pass.
+
+    NOTE: This op is registered as ``torch.library.custom_op`` (opaque to
+    inductor) instead of ``triton_op`` + ``wrap_triton``. On the AMD MI300
+    (gfx942) + Triton 3.7 combination, the analysis pass
+    ``identify_mutated_tensors`` raises ``IndexError('Function argument index
+    out of range')`` while generating TTIR. PyTorch then falls back to the
+    conservative "all inputs mutated" path, but in this PyTorch build that
+    fallback only checks ``isinstance(value, Tensor)`` and misses ``TensorBox``
+    values seen during inductor lowering, so the kernel call is silently
+    eliminated by DCE and the returned ``torch.empty`` buffers leak as the
+    "outputs". The opaque ``custom_op`` registration sidesteps the
+    ``identify_mutated_tensors`` path entirely and matches the pattern already
+    used by ``quant_fp8_blockwise_impl`` and
+    ``quant_fp8_blockwise_for_weight_impl``.
+    """
+    assert x.is_contiguous() and x.dim() == 2, "Input must be 2D and contiguous"
+
+    M, N = x.shape
+    row_scales_shape = (M, triton.cdiv(N, block_size))
+    col_scales_shape = (triton.cdiv(M, block_size), N)
+
+    x_fp8_row = torch.empty((M, N), dtype=dtype, device=x.device)
+    x_scales_row = torch.empty(row_scales_shape, dtype=torch.float32, device=x.device)
+    x_fp8_col = torch.empty((M, N), dtype=dtype, device=x.device)
+    x_scales_col = torch.empty(col_scales_shape, dtype=torch.float32, device=x.device)
+
+    grid = (triton.cdiv(M, block_size), triton.cdiv(N, block_size))
+    quant_fp8_blockwise_dual_kernel[grid](
+        x,
+        x_fp8_row,
+        x_scales_row,
+        x_fp8_col,
+        x_scales_col,
+        M,
+        N,
+        block_size,
+        torch.finfo(dtype).max,
+    )
+    return x_fp8_row, x_scales_row, x_fp8_col, x_scales_col
+
+
+@quant_fp8_blockwise_dual_impl.register_fake
+def quant_fp8_blockwise_dual_impl_meta(
+    x: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert x.dim() == 2, "Input must be 2D"
+    M, N = x.shape
+    row_scales_shape = (M, triton.cdiv(N, block_size))
+    col_scales_shape = (triton.cdiv(M, block_size), N)
+    x_fp8_row = torch.empty((M, N), dtype=dtype, device=x.device)
+    x_scales_row = torch.empty(row_scales_shape, dtype=torch.float32, device=x.device)
+    x_fp8_col = torch.empty((M, N), dtype=dtype, device=x.device)
+    x_scales_col = torch.empty(col_scales_shape, dtype=torch.float32, device=x.device)
+    return x_fp8_row, x_scales_row, x_fp8_col, x_scales_col
 
 
 @triton_op("primus_turbo::quant_fp8_blockwise_segment_m_impl", mutates_args=())
@@ -299,6 +372,8 @@ def quantize_mxfp8_impl(
     mxfp8_support, reason = check_mxfp8_support()
     assert mxfp8_support, reason
 
+    assert block_size == MXFP8_BLOCK_SIZE, f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
+
     scaling_recipe = ScalingRecipe() if scaling_recipe is None else scaling_recipe
     if with_trans:
         scaling_recipe_for_trans = (
@@ -316,6 +391,7 @@ def quantize_mxfp8_impl(
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
             out_dtype,
+            MXFP8_PADDING_ALIGN_SIZE,
             scaling_recipe.use_2d_block,
             scaling_recipe_for_trans.use_2d_block,
             scaling_recipe.shuffle_scale,
@@ -328,6 +404,7 @@ def quantize_mxfp8_impl(
             x,
             out_dtype,
             axis,
+            MXFP8_PADDING_ALIGN_SIZE,
             scaling_recipe.use_2d_block,
             scaling_recipe.shuffle_scale,
             scaling_recipe.shuffle_out,
@@ -446,6 +523,8 @@ def quantize_mxfp4_impl(
     mxfp4_support, reason = check_mxfp4_support()
     assert mxfp4_support, reason
 
+    assert block_size == MXFP4_BLOCK_SIZE, f"The block size must be {MXFP4_BLOCK_SIZE} for MXFP4 quantization"
+
     scaling_recipe = ScalingRecipe() if scaling_recipe is None else scaling_recipe
     if with_trans:
         scaling_recipe_for_trans = (
@@ -463,6 +542,7 @@ def quantize_mxfp4_impl(
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp4_dual(
             x,
             out_dtype,
+            MXFP4_PADDING_ALIGN_SIZE,
             scaling_recipe.use_2d_block,
             scaling_recipe.use_sr,
             scaling_recipe.use_rht,
@@ -479,6 +559,7 @@ def quantize_mxfp4_impl(
             x,
             out_dtype,
             axis,
+            MXFP4_PADDING_ALIGN_SIZE,
             scaling_recipe.use_2d_block,
             scaling_recipe.use_sr,
             scaling_recipe.use_rht,
