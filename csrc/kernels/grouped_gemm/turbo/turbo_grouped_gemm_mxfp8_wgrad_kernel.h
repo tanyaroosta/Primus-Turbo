@@ -145,11 +145,9 @@ __device__ __forceinline__ void turbo_grouped_gemm_mxfp8_wgrad_compute_tile(
 
     tile.zero_c_agpr();
     wait_vmcnt<0>();
-    // Drain in-flight buffer_load_lds LDS-write half.  `wait_vmcnt<0>` above
-    // only waits the GMEM-fetch half.  `__threadfence()` lowers to
-    // `buffer_wbl2 sc1 + buffer_inv sc1` which forces HW to drain the
-    // LDS-write half before retire.
-    __threadfence();
+    // Drain in-flight buffer_load_lds GMEM->LDS writes before the barrier.
+    // (Replaces a per-tile __threadfence(); L2 coherence is hoisted to kernel entry.)
+    wait_lgkmcnt<0>();
     __builtin_amdgcn_s_barrier();
 
     uint32_t cur  = 0;
@@ -476,6 +474,11 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_wgrad_256x256x128_16x16x
 
     const int32_t tiles_per_group = grid_n * grid_k;
     const int32_t total_tiles     = tiles_per_group * group_num;
+
+    // Invalidate this XCD's L2 once so buffer_load_lds reads fresh inputs, not
+    // stale lines from a prior call's reused scale workspace. Inputs are read-only,
+    // so one invalidate per block covers all its tiles (vs. the old per-tile fence).
+    __threadfence();
     for (int32_t tile_id = (int32_t) blockIdx.x; tile_id < total_tiles;
          tile_id += (int32_t) gridDim.x) {
         const int32_t group_id = tile_id / tiles_per_group;
