@@ -80,7 +80,7 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
     if (grid_x_hint > 0) {
         grid_x = (int32_t) grid_x_hint;
     } else {
-        constexpr int64_t ALIGN = primus_turbo::detail::MXFP8_PADDING_ALIGN_SIZE;
+        constexpr int64_t ALIGN = primus_turbo::detail::MXFP8_GROUP_M_ALIGN;
         const int64_t     total_m_upper =
             ((int64_t) total_m_in + group_num * ALIGN + ALIGN - 1) / ALIGN * ALIGN;
         grid_x = (int32_t) ((total_m_upper + 255) / 256);
@@ -113,7 +113,7 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
                         : reinterpret_cast<const int64_t *>(group_offs.data_ptr());
                 params.c_padding_align_mask =
                     c_group_offs.has_value()
-                        ? (int32_t) (primus_turbo::detail::MXFP8_PADDING_ALIGN_SIZE - 1)
+                        ? (int32_t) (primus_turbo::detail::MXFP8_GROUP_M_ALIGN - 1)
                         : 0;
                 params.group_num = (int32_t) group_num; params.total_m = (int32_t) total_m_in;
                 params.n = (int32_t) n; params.k = (int32_t) k;

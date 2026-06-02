@@ -44,6 +44,11 @@ constexpr int MXFP8_BLOCK_SIZE = 32;
 constexpr int MXFP4_PADDING_ALIGN_SIZE = 128;
 constexpr int MXFP8_PADDING_ALIGN_SIZE = 128;
 
+// Per-group M padding for the grouped MXFP8 path.  Rowwise (fwd/dgrad A) only
+// needs M aligned to the GEMM's M granularity (16); colwise (wgrad K-reduction)
+// still pads per-group M to MXFP8_PADDING_ALIGN_SIZE (128).
+constexpr int MXFP8_GROUP_M_ALIGN = 16;
+
 struct ScalingRecipe {
     bool use_2d_block = false;
     bool use_sr       = false;
@@ -121,11 +126,12 @@ void quantize_mxfp8_dual_perg_impl(
 template <typename IType, typename OType>
 void quantize_mxfp8_dual_grouped_impl(
     const IType *input, OType *rowwise_output, uint8_t *rowwise_scale, OType *colwise_output,
-    uint8_t *colwise_scale, const int64_t *group_offs, const int64_t *group_offs_padded, int G,
-    int total_M_padded, int N, int N_pad, int rowwise_scale_stride, int colwise_scale_stride,
-    int rowwise_scale_N, int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M,
-    int colwise_scale_N, int colwise_scale_M_pad, int colwise_scale_N_pad,
-    detail::ScalingRecipe rowwise_recipe, detail::ScalingRecipe colwise_recipe, hipStream_t stream);
+    uint8_t *colwise_scale, const int64_t *group_offs, const int64_t *group_offs_padded,
+    const int64_t *group_offs_padded_row, int G, int total_M_padded, int N, int N_pad,
+    int rowwise_scale_stride, int colwise_scale_stride, int rowwise_scale_N,
+    int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M, int colwise_scale_N,
+    int colwise_scale_M_pad, int colwise_scale_N_pad, detail::ScalingRecipe rowwise_recipe,
+    detail::ScalingRecipe colwise_recipe, hipStream_t stream);
 
 template <typename IType, typename OType>
 void quantize_mxfp8_impl(const IType *input, OType *output, uint8_t *scale,

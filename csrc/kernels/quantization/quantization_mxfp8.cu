@@ -929,7 +929,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_grou
     const IType *__restrict__ input, OType *__restrict__ rowwise_fp8,
     uint8_t *__restrict__ rowwise_scale, OType *__restrict__ colwise_fp8,
     uint8_t *__restrict__ colwise_scale, const int64_t *__restrict__ group_offs,
-    const int64_t *__restrict__ group_offs_padded, const int G, const int N, const int M_pad,
+    const int64_t *__restrict__ group_offs_padded,
+    const int64_t *__restrict__ group_offs_padded_row, const int G, const int N, const int M_pad,
     const int N_pad, const int rowwise_scale_stride, const int colwise_scale_stride,
     const int rowwise_scale_N, const int rowwise_scale_M_pad, const int rowwise_scale_N_pad,
     const int colwise_scale_M, const int colwise_scale_N, const int colwise_scale_M_pad,
@@ -970,6 +971,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_grou
     // though they read across the over-allocated region.
     __shared__ int64_t s_group_offs_orig;
     __shared__ int64_t s_group_offs_pad;
+    __shared__ int64_t s_group_offs_pad_row;
     __shared__ int64_t s_real_end_in_pad;
     if (tid == 0) {
         int g = -1;
@@ -980,19 +982,22 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_grou
             }
         }
         if (g >= 0) {
-            s_group_offs_orig = group_offs[g];
-            s_group_offs_pad  = group_offs_padded[g];
-            s_real_end_in_pad = group_offs_padded[g] + (group_offs[g + 1] - group_offs[g]);
+            s_group_offs_orig    = group_offs[g];
+            s_group_offs_pad     = group_offs_padded[g];
+            s_group_offs_pad_row = group_offs_padded_row[g];
+            s_real_end_in_pad    = group_offs_padded[g] + (group_offs[g + 1] - group_offs[g]);
         } else {
-            s_group_offs_orig = 0;
-            s_group_offs_pad  = base_m;
-            s_real_end_in_pad = base_m; // every row falls into zero-pad branch
+            s_group_offs_orig    = 0;
+            s_group_offs_pad     = base_m;
+            s_group_offs_pad_row = base_m;
+            s_real_end_in_pad    = base_m; // every row falls into zero-pad branch
         }
     }
     __syncthreads();
-    const int64_t group_offs_orig = s_group_offs_orig;
-    const int64_t group_offs_pad  = s_group_offs_pad;
-    const int64_t real_end_in_pad = s_real_end_in_pad;
+    const int64_t group_offs_orig    = s_group_offs_orig;
+    const int64_t group_offs_pad     = s_group_offs_pad;
+    const int64_t group_offs_pad_row = s_group_offs_pad_row;
+    const int64_t real_end_in_pad    = s_real_end_in_pad;
 
     __shared__ uint16_t s_tile[WARPS_PER_BLOCK][MXFP8_BLOCK_SIZE][MXFP8_BLOCK_SIZE + SMEM_PADDING];
     __shared__ uint32_t
@@ -1104,7 +1109,11 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_grou
             }
         }
 
-        // ---------------- Rowwise: store FP8 + scale (write all rows up to M_pad) -
+        // ---------------- Rowwise: store FP8 + scale (16-padded M layout) -------
+        // Rowwise pads each group's M to MXFP8_GROUP_M_ALIGN (16): the real row at
+        // padded-128 position ``global_row`` is scattered to its 16-padded position
+        // ``row_out``.  Only real rows (< real_end_in_pad) are written.  Colwise
+        // below keeps the 128-padded layout (wgrad K-reduction).
         {
             const int col_base   = thread_in_row * ELEMS_PER_THREAD;
             const int global_col = tile_n + col_base;
@@ -1114,35 +1123,36 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_grou
                 const int local_row  = pass * ROWS_PER_PASS + row_in_warp;
                 const int global_row = tile_m + local_row;
 
-                if (global_row < M_pad) {
+                if (global_row < real_end_in_pad) {
+                    const int64_t row_out =
+                        group_offs_pad_row + (static_cast<int64_t>(global_row) - group_offs_pad);
                     uint32_t fp8x4 = cvt_f32x4_to_fp8x4<OType>(
                         r_rowwise_vals[pass][0], r_rowwise_vals[pass][1], r_rowwise_vals[pass][2],
                         r_rowwise_vals[pass][3], r_rowwise_scale_native[pass]);
 
                     if (global_col < N_pad) {
                         if (shuffle_rowwise) {
-                            int shuffled_idx =
-                                compute_shuffled_index<OType>(global_row, global_col, K_packed);
+                            int shuffled_idx = compute_shuffled_index<OType>(
+                                static_cast<int>(row_out), global_col, K_packed);
                             *reinterpret_cast<uint32_t *>(rowwise_fp8 + shuffled_idx) = fp8x4;
                         } else {
-                            *reinterpret_cast<uint32_t *>(
-                                rowwise_fp8 + static_cast<int64_t>(global_row) * K_packed +
-                                global_col) = fp8x4;
+                            *reinterpret_cast<uint32_t *>(rowwise_fp8 + row_out * K_packed +
+                                                          global_col) = fp8x4;
                         }
                     }
 
                     if (thread_in_row == 0) {
                         int scale_col = block_n * NUM_CHUNKS_N + chunk_n;
                         if (shuffle_rowwise_scale) {
-                            if (scale_col < rowwise_scale_N && global_row < rowwise_scale_M_pad &&
+                            if (scale_col < rowwise_scale_N && row_out < rowwise_scale_M_pad &&
                                 scale_col < rowwise_scale_N_pad) {
-                                int idx = compute_shuffle_scale_index(global_row, scale_col,
-                                                                      rowwise_scale_N_pad);
+                                int idx = compute_shuffle_scale_index(
+                                    static_cast<int>(row_out), scale_col, rowwise_scale_N_pad);
                                 rowwise_scale[idx] = r_rowwise_scale_e8m0[pass];
                             }
                         } else {
                             if (scale_col < rowwise_scale_N) {
-                                rowwise_scale[global_row * rowwise_scale_stride + scale_col] =
+                                rowwise_scale[row_out * rowwise_scale_stride + scale_col] =
                                     r_rowwise_scale_e8m0[pass];
                             }
                         }
@@ -1322,11 +1332,12 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_grou
 template <typename IType, typename OType>
 void quantize_mxfp8_dual_grouped_impl(
     const IType *input, OType *rowwise_output, uint8_t *rowwise_scale, OType *colwise_output,
-    uint8_t *colwise_scale, const int64_t *group_offs, const int64_t *group_offs_padded, int G,
-    int total_M_padded, int N, int N_pad, int rowwise_scale_stride, int colwise_scale_stride,
-    int rowwise_scale_N, int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M,
-    int colwise_scale_N, int colwise_scale_M_pad, int colwise_scale_N_pad,
-    ScalingRecipe rowwise_recipe, ScalingRecipe colwise_recipe, hipStream_t stream) {
+    uint8_t *colwise_scale, const int64_t *group_offs, const int64_t *group_offs_padded,
+    const int64_t *group_offs_padded_row, int G, int total_M_padded, int N, int N_pad,
+    int rowwise_scale_stride, int colwise_scale_stride, int rowwise_scale_N,
+    int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M, int colwise_scale_N,
+    int colwise_scale_M_pad, int colwise_scale_N_pad, ScalingRecipe rowwise_recipe,
+    ScalingRecipe colwise_recipe, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(rowwise_recipe.use_rht == false, "MXFP8 not support RHT");
     PRIMUS_TURBO_CHECK(colwise_recipe.use_rht == false, "MXFP8 not support RHT");
     PRIMUS_TURBO_CHECK(rowwise_recipe.use_sr == false, "MXFP8 not support SR");
@@ -1337,11 +1348,11 @@ void quantize_mxfp8_dual_grouped_impl(
 
 #define QUANTIZE_MXFP8_DUAL_GROUPED                                                                \
     input, rowwise_output, rowwise_scale, colwise_output, colwise_scale, group_offs,               \
-        group_offs_padded, G, N, total_M_padded, N_pad, rowwise_scale_stride,                      \
-        colwise_scale_stride, rowwise_scale_N, rowwise_scale_M_pad, rowwise_scale_N_pad,           \
-        colwise_scale_M, colwise_scale_N, colwise_scale_M_pad, colwise_scale_N_pad,                \
-        rowwise_recipe.shuffle_out, colwise_recipe.shuffle_out, rowwise_recipe.shuffle_scale,      \
-        colwise_recipe.shuffle_scale
+        group_offs_padded, group_offs_padded_row, G, N, total_M_padded, N_pad,                     \
+        rowwise_scale_stride, colwise_scale_stride, rowwise_scale_N, rowwise_scale_M_pad,          \
+        rowwise_scale_N_pad, colwise_scale_M, colwise_scale_N, colwise_scale_M_pad,                \
+        colwise_scale_N_pad, rowwise_recipe.shuffle_out, colwise_recipe.shuffle_out,               \
+        rowwise_recipe.shuffle_scale, colwise_recipe.shuffle_scale
 
 #define QUANTIZE_MXFP8_DUAL_GROUPED_LAUNCH(ROWWISE_USE_2D_BLOCK, COLWISE_USE_2D_BLOCK)             \
     quantize_mxfp8_dual_grouped_kernel<IType, OType, ROWWISE_USE_2D_BLOCK, COLWISE_USE_2D_BLOCK>   \
@@ -1368,35 +1379,35 @@ void quantize_mxfp8_dual_grouped_impl(
 template void quantize_mxfp8_dual_grouped_impl<dtype::float16, dtype::float8_e5m2>(
     const dtype::float16 *x, dtype::float8_e5m2 *rowwise_output, uint8_t *rowwise_scale,
     dtype::float8_e5m2 *colwise_output, uint8_t *colwise_scale, const int64_t *group_offs,
-    const int64_t *group_offs_padded, int G, int total_M_padded, int N, int N_pad,
-    int rowwise_scale_stride, int colwise_scale_stride, int rowwise_scale_N,
-    int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M, int colwise_scale_N,
-    int colwise_scale_M_pad, int colwise_scale_N_pad, ScalingRecipe rowwise_recipe,
-    ScalingRecipe colwise_recipe, hipStream_t stream);
+    const int64_t *group_offs_padded, const int64_t *group_offs_padded_row, int G,
+    int total_M_padded, int N, int N_pad, int rowwise_scale_stride, int colwise_scale_stride,
+    int rowwise_scale_N, int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M,
+    int colwise_scale_N, int colwise_scale_M_pad, int colwise_scale_N_pad,
+    ScalingRecipe rowwise_recipe, ScalingRecipe colwise_recipe, hipStream_t stream);
 template void quantize_mxfp8_dual_grouped_impl<dtype::bfloat16, dtype::float8_e5m2>(
     const dtype::bfloat16 *x, dtype::float8_e5m2 *rowwise_output, uint8_t *rowwise_scale,
     dtype::float8_e5m2 *colwise_output, uint8_t *colwise_scale, const int64_t *group_offs,
-    const int64_t *group_offs_padded, int G, int total_M_padded, int N, int N_pad,
-    int rowwise_scale_stride, int colwise_scale_stride, int rowwise_scale_N,
-    int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M, int colwise_scale_N,
-    int colwise_scale_M_pad, int colwise_scale_N_pad, ScalingRecipe rowwise_recipe,
-    ScalingRecipe colwise_recipe, hipStream_t stream);
+    const int64_t *group_offs_padded, const int64_t *group_offs_padded_row, int G,
+    int total_M_padded, int N, int N_pad, int rowwise_scale_stride, int colwise_scale_stride,
+    int rowwise_scale_N, int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M,
+    int colwise_scale_N, int colwise_scale_M_pad, int colwise_scale_N_pad,
+    ScalingRecipe rowwise_recipe, ScalingRecipe colwise_recipe, hipStream_t stream);
 template void quantize_mxfp8_dual_grouped_impl<dtype::float16, dtype::float8_e4m3>(
     const dtype::float16 *x, dtype::float8_e4m3 *rowwise_output, uint8_t *rowwise_scale,
     dtype::float8_e4m3 *colwise_output, uint8_t *colwise_scale, const int64_t *group_offs,
-    const int64_t *group_offs_padded, int G, int total_M_padded, int N, int N_pad,
-    int rowwise_scale_stride, int colwise_scale_stride, int rowwise_scale_N,
-    int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M, int colwise_scale_N,
-    int colwise_scale_M_pad, int colwise_scale_N_pad, ScalingRecipe rowwise_recipe,
-    ScalingRecipe colwise_recipe, hipStream_t stream);
+    const int64_t *group_offs_padded, const int64_t *group_offs_padded_row, int G,
+    int total_M_padded, int N, int N_pad, int rowwise_scale_stride, int colwise_scale_stride,
+    int rowwise_scale_N, int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M,
+    int colwise_scale_N, int colwise_scale_M_pad, int colwise_scale_N_pad,
+    ScalingRecipe rowwise_recipe, ScalingRecipe colwise_recipe, hipStream_t stream);
 template void quantize_mxfp8_dual_grouped_impl<dtype::bfloat16, dtype::float8_e4m3>(
     const dtype::bfloat16 *x, dtype::float8_e4m3 *rowwise_output, uint8_t *rowwise_scale,
     dtype::float8_e4m3 *colwise_output, uint8_t *colwise_scale, const int64_t *group_offs,
-    const int64_t *group_offs_padded, int G, int total_M_padded, int N, int N_pad,
-    int rowwise_scale_stride, int colwise_scale_stride, int rowwise_scale_N,
-    int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M, int colwise_scale_N,
-    int colwise_scale_M_pad, int colwise_scale_N_pad, ScalingRecipe rowwise_recipe,
-    ScalingRecipe colwise_recipe, hipStream_t stream);
+    const int64_t *group_offs_padded, const int64_t *group_offs_padded_row, int G,
+    int total_M_padded, int N, int N_pad, int rowwise_scale_stride, int colwise_scale_stride,
+    int rowwise_scale_N, int rowwise_scale_M_pad, int rowwise_scale_N_pad, int colwise_scale_M,
+    int colwise_scale_N, int colwise_scale_M_pad, int colwise_scale_N_pad,
+    ScalingRecipe rowwise_recipe, ScalingRecipe colwise_recipe, hipStream_t stream);
 
 template <typename IType, typename OType>
 void quantize_mxfp8_dual_impl(const IType *input, OType *rowwise_output, uint8_t *rowwise_scale,

@@ -269,13 +269,15 @@ quantize_mxfp8_dual_grouped_meta(const at::Tensor input, const at::Tensor group_
 
     constexpr int64_t ALIGN = MXFP8_PADDING_ALIGN_SIZE;
 
-    const int64_t G       = group_lens.size(0);
-    const int64_t total_M = input.size(0);
-    const int64_t N       = input.size(1);
-    const int64_t M_pad   = cdiv(total_M + G * ALIGN, ALIGN) * ALIGN;
-    const int64_t N_pad   = cdiv(N, ALIGN) * ALIGN;
+    const int64_t     G         = group_lens.size(0);
+    const int64_t     total_M   = input.size(0);
+    const int64_t     N         = input.size(1);
+    constexpr int64_t ROW_ALIGN = MXFP8_GROUP_M_ALIGN; // = 16
+    const int64_t     M_pad     = cdiv(total_M + G * ALIGN, ALIGN) * ALIGN;
+    const int64_t     M_pad_row = cdiv(total_M + G * ROW_ALIGN, ROW_ALIGN) * ROW_ALIGN;
+    const int64_t     N_pad     = cdiv(N, ALIGN) * ALIGN;
 
-    int64_t rowwise_scale_M_pad = cdiv(M_pad, 256) * 256;
+    int64_t rowwise_scale_M_pad = cdiv(M_pad_row, 256) * 256;
     int64_t rowwise_scale_N     = cdiv(N_pad, MXFP8_BLOCK_SIZE);
     int64_t rowwise_scale_N_pad = cdiv(rowwise_scale_N, 8) * 8;
 
@@ -284,12 +286,12 @@ quantize_mxfp8_dual_grouped_meta(const at::Tensor input, const at::Tensor group_
         rowwise_scale = at::empty({rowwise_scale_M_pad, rowwise_scale_N_pad},
                                   at::TensorOptions().dtype(at::kByte).device(at::kMeta));
     } else {
-        rowwise_scale = at::empty({M_pad, rowwise_scale_N},
+        rowwise_scale = at::empty({M_pad_row, rowwise_scale_N},
                                   at::TensorOptions().dtype(at::kByte).device(at::kMeta));
     }
 
     at::Tensor rowwise_output =
-        at::empty({M_pad, N_pad}, at::TensorOptions().dtype(at::kByte).device(at::kMeta));
+        at::empty({M_pad_row, N_pad}, at::TensorOptions().dtype(at::kByte).device(at::kMeta));
 
     int64_t colwise_scale_M_pad = cdiv(N, 256) * 256;
     int64_t colwise_scale_N     = cdiv(M_pad, MXFP8_BLOCK_SIZE);
@@ -307,15 +309,17 @@ quantize_mxfp8_dual_grouped_meta(const at::Tensor input, const at::Tensor group_
     at::Tensor colwise_output =
         at::empty({N, M_pad}, at::TensorOptions().dtype(at::kByte).device(at::kMeta));
 
-    auto group_lens_padded = at::empty_like(group_lens);
-    auto group_offs_padded = at::empty({G + 1}, group_offs.options());
+    auto group_lens_padded     = at::empty_like(group_lens);
+    auto group_offs_padded     = at::empty({G + 1}, group_offs.options());
+    auto group_offs_padded_row = at::empty({G + 1}, group_offs.options());
 
     return {rowwise_output.view(dest_dtype),
             rowwise_scale.view(at::kFloat8_e8m0fnu),
             colwise_output.view(dest_dtype),
             colwise_scale.view(at::kFloat8_e8m0fnu),
             group_lens_padded,
-            group_offs_padded};
+            group_offs_padded,
+            group_offs_padded_row};
 }
 
 std::vector<at::Tensor> quantize_mxfp8_dual_perg_meta(const at::Tensor     input,

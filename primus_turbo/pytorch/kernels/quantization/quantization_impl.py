@@ -418,7 +418,7 @@ def quantize_mxfp8_dual_grouped_impl(
     group_offs: torch.Tensor,
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """MXFP8 dual quantization fused with per-group M-axis zero-padding.
 
     Each per-group region of ``x`` (defined by ``group_lens`` /

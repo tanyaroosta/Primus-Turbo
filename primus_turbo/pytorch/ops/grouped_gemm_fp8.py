@@ -533,13 +533,21 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
         # Fused grouped quant for A: produces row + col MXFP8 outputs
         # in the padded layout AND computes the padded per-group layout
         # on GPU (no D2H sync).
-        a_fp8_row, a_scale_inv_row, a_fp8_col, a_scale_inv_col, _, group_offs_padded = (
-            quantize_mxfp8_dual_grouped_impl(
-                a,
-                a_dtype,
-                group_lens,
-                group_offs,
-            )
+        # rowwise A is 16-padded (read via group_offs_padded_row); colwise A is
+        # 128-padded (wgrad, read via group_offs_padded).
+        (
+            a_fp8_row,
+            a_scale_inv_row,
+            a_fp8_col,
+            a_scale_inv_col,
+            _,
+            group_offs_padded,
+            group_offs_padded_row,
+        ) = quantize_mxfp8_dual_grouped_impl(
+            a,
+            a_dtype,
+            group_lens,
+            group_offs,
         )
         # Per-group dual quant for B: rowwise (G, N, K_pad) for fwd,
         # colwise (G, K, N_pad) for dgrad, both ready for GEMM.
@@ -566,7 +574,7 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
             a_scale_inv_row,
             b_scale_inv_row,
             group_lens,
-            group_offs_padded,
+            group_offs_padded_row,
             trans_a=False,
             trans_b=True,
             out_dtype=out_dtype,
@@ -616,6 +624,7 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
             grad_out_t_scale_inv,
             group_lens_padded,
             _,
+            group_offs_padded_row,
         ) = quantize_mxfp8_dual_grouped_impl(
             grad_out,
             grad_out_dtype,
@@ -623,14 +632,14 @@ class GroupedGemmFP8MXFunc(torch.autograd.Function):
             group_offs,
         )
 
-        # dgrad: store-side unpad fused like fwd.
+        # dgrad: read grad_out from 16-padded rowwise layout, write tight via c_group_offs.
         grad_a = grouped_gemm_fp8_impl(
             grad_out_fp8_row,
             b_fp8_col,
             grad_out_scale_inv_row,
             b_scale_inv_col,
             group_lens,
-            group_offs_padded,
+            group_offs_padded_row,
             trans_a=False,
             trans_b=True,
             out_dtype=ctx.out_dtype,

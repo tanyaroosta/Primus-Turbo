@@ -700,8 +700,12 @@ quantize_mxfp8_dual_grouped(const at::Tensor input, const at::Tensor group_lens,
     // Host-known upper bound for total_M_padded.  Worst-case padding is
     // ``ALIGN - 1`` rows per group; we round up to a multiple of
     // ALIGN so wgrad's ``total_m % 128 == 0`` check is satisfied.
-    const int64_t M_pad = cdiv(total_M + G * ALIGN, ALIGN) * ALIGN;
-    const int64_t N_pad = cdiv(N, ALIGN) * ALIGN;
+    // ``M_pad`` = colwise (wgrad) layout, 128-aligned per group.
+    // ``M_pad_row`` = rowwise (fwd/dgrad) layout, 16-aligned per group.
+    constexpr int64_t ROW_ALIGN = MXFP8_GROUP_M_ALIGN; // = 16
+    const int64_t     M_pad     = cdiv(total_M + G * ALIGN, ALIGN) * ALIGN;
+    const int64_t     M_pad_row = cdiv(total_M + G * ROW_ALIGN, ROW_ALIGN) * ROW_ALIGN;
+    const int64_t     N_pad     = cdiv(N, ALIGN) * ALIGN;
 
     PRIMUS_TURBO_CHECK(N % MXFP8_BLOCK_SIZE == 0, "N must be divisible by ", MXFP8_BLOCK_SIZE);
 
@@ -723,8 +727,14 @@ quantize_mxfp8_dual_grouped(const at::Tensor input, const at::Tensor group_lens,
     primus_turbo::compute_padded_layout_gpu(
         group_lens.data_ptr<int64_t>(), group_lens_padded.data_ptr<int64_t>(),
         group_offs_padded.data_ptr<int64_t>(), static_cast<int>(G), ALIGN, stream);
+    auto group_lens_padded_row = at::empty_like(group_lens);
+    auto group_offs_padded_row = at::empty({G + 1}, group_offs.options());
+    primus_turbo::compute_padded_layout_gpu(
+        group_lens.data_ptr<int64_t>(), group_lens_padded_row.data_ptr<int64_t>(),
+        group_offs_padded_row.data_ptr<int64_t>(), static_cast<int>(G), ROW_ALIGN, stream);
 
-    int64_t rowwise_scale_M_pad = cdiv(M_pad, 256) * 256;
+    // Rowwise (fwd/dgrad A): 16-padded per-group M layout (M_pad_row rows).
+    int64_t rowwise_scale_M_pad = cdiv(M_pad_row, 256) * 256;
     int64_t rowwise_scale_N     = cdiv(N_pad, MXFP8_BLOCK_SIZE);
     int64_t rowwise_scale_N_pad = cdiv(rowwise_scale_N, 8) * 8;
 
@@ -735,13 +745,13 @@ quantize_mxfp8_dual_grouped(const at::Tensor input, const at::Tensor group_lens,
                                  at::TensorOptions().dtype(at::kByte).device(device));
         rowwise_scale_stride = rowwise_scale.stride(0);
     } else {
-        rowwise_scale        = at::empty({M_pad, rowwise_scale_N},
+        rowwise_scale        = at::empty({M_pad_row, rowwise_scale_N},
                                          at::TensorOptions().dtype(at::kByte).device(device));
         rowwise_scale_stride = rowwise_scale_N;
     }
 
     at::Tensor rowwise_output =
-        at::empty({M_pad, N_pad}, at::TensorOptions().dtype(at::kByte).device(device));
+        at::empty({M_pad_row, N_pad}, at::TensorOptions().dtype(at::kByte).device(device));
 
     int64_t colwise_scale_M_pad = cdiv(N, 256) * 256;
     int64_t colwise_scale_N     = cdiv(M_pad, MXFP8_BLOCK_SIZE);
@@ -770,10 +780,11 @@ quantize_mxfp8_dual_grouped(const at::Tensor input, const at::Tensor group_lens,
                 rowwise_scale.data_ptr<uint8_t>(),
                 reinterpret_cast<OType *>(colwise_output.data_ptr()),
                 colwise_scale.data_ptr<uint8_t>(), group_offs.data_ptr<int64_t>(),
-                group_offs_padded.data_ptr<int64_t>(), static_cast<int>(G), static_cast<int>(M_pad),
-                static_cast<int>(N), static_cast<int>(N_pad), rowwise_scale_stride,
-                colwise_scale_stride, rowwise_scale_N, rowwise_scale_M_pad, rowwise_scale_N_pad, N,
-                colwise_scale_N, colwise_scale_M_pad, colwise_scale_N_pad,
+                group_offs_padded.data_ptr<int64_t>(), group_offs_padded_row.data_ptr<int64_t>(),
+                static_cast<int>(G), static_cast<int>(M_pad), static_cast<int>(N),
+                static_cast<int>(N_pad), rowwise_scale_stride, colwise_scale_stride,
+                rowwise_scale_N, rowwise_scale_M_pad, rowwise_scale_N_pad, N, colwise_scale_N,
+                colwise_scale_M_pad, colwise_scale_N_pad,
                 ScalingRecipe(rowwise_use_2d_block, false, false, shuffle_rowwise_scale,
                               shuffle_rowwise),
                 ScalingRecipe(colwise_use_2d_block, false, false, shuffle_colwise_scale,
@@ -786,7 +797,8 @@ quantize_mxfp8_dual_grouped(const at::Tensor input, const at::Tensor group_lens,
             colwise_output.view(dest_dtype),
             colwise_scale.view(at::kFloat8_e8m0fnu),
             group_lens_padded,
-            group_offs_padded};
+            group_offs_padded,
+            group_offs_padded_row};
 }
 
 // Quantize MXFP8 with single mode (rowwise or colwise)
