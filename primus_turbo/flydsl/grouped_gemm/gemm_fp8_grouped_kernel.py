@@ -820,7 +820,13 @@ def compile_grouped_nn_persistent(
             a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
             b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
             a_s2r = S2RLoader(wave_m, N_TILES_A)
-            b_s2r = S2RLoaderTr(wave_n, N_TILES_B, 32)
+            # B transpose-load via inline-asm ds_read_b64_tr_b8 (Path J): the
+            # intrinsic forces the backend's SIInsertWaitcnts to emit a vmcnt(0)
+            # drain before every wave-coop transpose read; the opaque asm hides
+            # the reads so the backend keeps load/mfma overlap. Requires
+            # agpr_alloc>0 (set by agpr_inplace) + matching chunk_stride/n_waves
+            # (G2SLoader default 1024 / 8 waves). Mirrors dense NN Path J (+5.8pp).
+            b_s2r = S2RLoaderTr(wave_n, N_TILES_B, 32, inline_asm=agpr_inplace)
             store_c = StoreCPerTensor(
                 A_scale, B_scale, C, m_end, c_n, mfma.idx, N_TILES_A, N_TILES_B, _out_ty
             )
