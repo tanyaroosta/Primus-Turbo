@@ -1630,6 +1630,18 @@ def compile_grouped_tn_wgrad(
 # caches, not compilation.
 _GROUPED_LAUNCH_CACHE: dict = {}
 
+# Dispatch knobs are read ONCE at import (config, not results — Rule-11 safe).
+# 5 per-call os.environ.get() lookups were ~5us of fixed CPU dispatch overhead,
+# which dominates small/short-K shapes (e.g. qwen B4 M2048: wrapper ~16us of a
+# 100us call). Set GROUPED_NT_FORCE_ENV=1 to re-read env per call (for the rare
+# per-call env-toggle diagnostic).
+_GRP_NT_PERSISTENT = os.environ.get("GROUPED_NT_PERSISTENT", "1") == "1"
+_GRP_NN_PERSISTENT = os.environ.get("GROUPED_NN_PERSISTENT", "1") == "1"
+_GRP_NT_XCD = int(os.environ.get("GROUPED_NT_XCD", "8"))
+_GRP_NN_XCD = int(os.environ.get("GROUPED_NN_XCD", "8"))
+_GRP_AGPR = os.environ.get("GROUPED_AGPR", "1") == "1"
+_GRP_FORCE_ENV = os.environ.get("GROUPED_NT_FORCE_ENV", "0") == "1"
+
 
 def grouped_gemm_fp8_tensorwise_flydsl_kernel(
     a: "torch.Tensor",
@@ -1655,24 +1667,24 @@ def grouped_gemm_fp8_tensorwise_flydsl_kernel(
     assert K == K_b, f"K mismatch a={K} b={K_b}"
 
     out = torch.empty((M_total, N), device=a.device, dtype=out_dtype)
-    go32 = group_offs.to(torch.int32)
+    go32 = group_offs if group_offs.dtype == torch.int32 else group_offs.to(torch.int32)
     out_fp16 = out_dtype == torch.float16
     cbsz = 1 if a.dtype == torch.float8_e5m2 else 0
     blgp = 1 if b.dtype == torch.float8_e5m2 else 0
 
-    # fwd (NT) / dgrad (NN) use the persistent CPU-sync-free kernels by default;
-    # set GROUPED_NT_PERSISTENT=0 / GROUPED_NN_PERSISTENT=0 to fall back to the
-    # over-launch kernels.
-    nt_persistent = os.environ.get("GROUPED_NT_PERSISTENT", "1") == "1"
-    nn_persistent = os.environ.get("GROUPED_NN_PERSISTENT", "1") == "1"
+    # Dispatch knobs read once at import (see module top). fwd (NT) / dgrad (NN)
+    # use the persistent CPU-sync-free kernels; XCD-remap default 8 (per-XCD L2
+    # reuse, +2.2pp fwd / +1.3pp dgrad); AGPR-inplace accum default on.
+    if _GRP_FORCE_ENV:
+        nt_persistent = os.environ.get("GROUPED_NT_PERSISTENT", "1") == "1"
+        nn_persistent = os.environ.get("GROUPED_NN_PERSISTENT", "1") == "1"
+        nt_xcd = int(os.environ.get("GROUPED_NT_XCD", "8"))
+        nn_xcd = int(os.environ.get("GROUPED_NN_XCD", "8"))
+        grp_agpr = os.environ.get("GROUPED_AGPR", "1") == "1"
+    else:
+        nt_persistent, nn_persistent = _GRP_NT_PERSISTENT, _GRP_NN_PERSISTENT
+        nt_xcd, nn_xcd, grp_agpr = _GRP_NT_XCD, _GRP_NN_XCD, _GRP_AGPR
     persistent = nt_persistent if trans_b else nn_persistent
-    # NT persistent knobs: XCD-remap (default 8 = per-XCD L2 reuse; warm-mean
-    # +2.2pp fwd geomean 0.919->0.941, same-group tiles cluster on one XCD so the
-    # group's B weights stay L2-resident), AGPR-inplace accum (default on — kills
-    # the VGPR spill).
-    nt_xcd = int(os.environ.get("GROUPED_NT_XCD", "8"))
-    nn_xcd = int(os.environ.get("GROUPED_NN_XCD", "8"))
-    grp_agpr = os.environ.get("GROUPED_AGPR", "1") == "1"  # AGPR-inplace accum (NT+NN)
     key = (K, G, trans_b, out_fp16, cbsz, blgp, persistent, nt_xcd, nn_xcd, grp_agpr)
     launch = _GROUPED_LAUNCH_CACHE.get(key)
     if launch is None:
