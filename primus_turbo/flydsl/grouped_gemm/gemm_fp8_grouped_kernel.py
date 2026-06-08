@@ -756,7 +756,11 @@ def compile_grouped_nn_persistent(
         # (see _collect_assigned_vars: only active-symbol method-bases/assignments
         # become iter_args). go_div/lds/A/B/C are only read or passed as call args.
         for t in range(pid, total_tiles, nsms):
-            # t -> (group_idx, tile_start) via O(G) scan.
+            # XCD remap of the tile id (bijection; identity when num_xcd<=1) —
+            # same-group tiles cluster on one XCD for per-XCD L2 reuse of B[g]
+            # (mirrors NT; +2.2pp there).
+            tt = xcd_remap_pid(t, total_tiles, num_xcd)
+            # tt -> (group_idx, tile_start) via O(G) scan.
             cum = fx.Int32(0)
             group_idx = fx.Int32(0)
             tile_start = fx.Int32(0)
@@ -766,7 +770,7 @@ def compile_grouped_nn_persistent(
                 mg = nx - p2
                 tg = ceildiv(mg, BLOCK_M) * n_blocks
                 nc = cum + tg
-                inq = (t >= cum) & (t < nc)
+                inq = (tt >= cum) & (tt < nc)
                 group_idx = arith.select(inq, fx.Int32(g), group_idx)
                 tile_start = arith.select(inq, cum, tile_start)
                 cum = nc
@@ -774,7 +778,7 @@ def compile_grouped_nn_persistent(
 
             m_start = _load_i32(go_div, group_idx)
             m_end = _load_i32(go_div, group_idx + 1)
-            local = t - tile_start
+            local = tt - tile_start
             local_block_m = local // n_blocks
             block_n = local % n_blocks
 
@@ -1667,8 +1671,9 @@ def grouped_gemm_fp8_tensorwise_flydsl_kernel(
     # group's B weights stay L2-resident), AGPR-inplace accum (default on — kills
     # the VGPR spill).
     nt_xcd = int(os.environ.get("GROUPED_NT_XCD", "8"))
+    nn_xcd = int(os.environ.get("GROUPED_NN_XCD", "8"))
     grp_agpr = os.environ.get("GROUPED_AGPR", "1") == "1"  # AGPR-inplace accum (NT+NN)
-    key = (K, G, trans_b, out_fp16, cbsz, blgp, persistent, nt_xcd, grp_agpr)
+    key = (K, G, trans_b, out_fp16, cbsz, blgp, persistent, nt_xcd, nn_xcd, grp_agpr)
     launch = _GROUPED_LAUNCH_CACHE.get(key)
     if launch is None:
         if trans_b:
@@ -1681,7 +1686,7 @@ def grouped_gemm_fp8_tensorwise_flydsl_kernel(
         else:
             if persistent:
                 launch = compile_grouped_nn_persistent(
-                    K=K, G=G, agpr_inplace=grp_agpr, out_fp16=out_fp16, cbsz=cbsz, blgp=blgp
+                    K=K, G=G, num_xcd=nn_xcd, agpr_inplace=grp_agpr, out_fp16=out_fp16, cbsz=cbsz, blgp=blgp
                 )
             else:
                 launch = compile_grouped_nn(K=K, G=G, out_fp16=out_fp16, cbsz=cbsz, blgp=blgp)
