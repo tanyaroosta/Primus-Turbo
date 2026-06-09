@@ -518,6 +518,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
     ):
+        assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor), "A and B must be torch.Tensor"
         assert config.granularity == ScalingGranularity.MX_BLOCKWISE
         assert a.ndim == 2, "A must be 2D [total_M, K]."
         assert b.ndim == 3, "B must be 3D."
