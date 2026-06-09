@@ -1433,6 +1433,7 @@ def compile_grouped_tn_wgrad(
     BLOCK_M: int = 256,
     BLOCK_N: int = 256,
     waves_per_eu: int = 2,
+    num_xcd: int = 8,
     cbsz: int = 0,
     blgp: int = 0,
     out_fp16: bool = False,
@@ -1492,7 +1493,12 @@ def compile_grouped_tn_wgrad(
         go = fx.rocdl.make_buffer_tensor(group_offs, max_size=False, num_records_bytes=(G + 1) * 4)
         go_div = fx.logical_divide(go, fx.make_layout(1, 1))
 
-        pid = fx.block_idx.x
+        # XCD remap (bijection over [0, G*TILES_PER_GROUP)): clusters a whole
+        # group's tiles onto one physical XCD so the group's shared lhs/rhs
+        # contraction rows stay L2-resident within that XCD (mirrors fwd/dgrad
+        # XCD win; for balanced groups per_xcd == TILES_PER_GROUP -> one group
+        # per XCD). identity when num_xcd<=1.
+        pid = xcd_remap_pid(fx.block_idx.x, G * TILES_PER_GROUP, num_xcd)
         group_idx = pid // TILES_PER_GROUP
         local = pid % TILES_PER_GROUP
         block_m = local // N_BLOCKS_N
@@ -1640,6 +1646,7 @@ _GRP_NN_PERSISTENT = os.environ.get("GROUPED_NN_PERSISTENT", "1") == "1"
 _GRP_NT_XCD = int(os.environ.get("GROUPED_NT_XCD", "8"))
 _GRP_NN_XCD = int(os.environ.get("GROUPED_NN_XCD", "8"))
 _GRP_AGPR = os.environ.get("GROUPED_AGPR", "1") == "1"
+_GRP_WGRAD_XCD = int(os.environ.get("GROUPED_WGRAD_XCD", "8"))
 _GRP_FORCE_ENV = os.environ.get("GROUPED_NT_FORCE_ENV", "0") == "1"
 
 
@@ -1752,11 +1759,12 @@ def grouped_gemm_fp8_variable_k_tensorwise_flydsl_kernel(
     cbsz = 1 if lhs.dtype == torch.float8_e5m2 else 0
     blgp = 1 if rhs.dtype == torch.float8_e5m2 else 0
 
-    key = (OUT_M, OUT_N, G, out_fp16, cbsz, blgp)
+    wgrad_xcd = int(os.environ.get("GROUPED_WGRAD_XCD", "8")) if _GRP_FORCE_ENV else _GRP_WGRAD_XCD
+    key = (OUT_M, OUT_N, G, out_fp16, cbsz, blgp, wgrad_xcd)
     launch = _GROUPED_WGRAD_LAUNCH_CACHE.get(key)
     if launch is None:
         launch = compile_grouped_tn_wgrad(
-            OUT_M=OUT_M, OUT_N=OUT_N, G=G, out_fp16=out_fp16, cbsz=cbsz, blgp=blgp
+            OUT_M=OUT_M, OUT_N=OUT_N, G=G, num_xcd=wgrad_xcd, out_fp16=out_fp16, cbsz=cbsz, blgp=blgp
         )
         _GROUPED_WGRAD_LAUNCH_CACHE[key] = launch
 
