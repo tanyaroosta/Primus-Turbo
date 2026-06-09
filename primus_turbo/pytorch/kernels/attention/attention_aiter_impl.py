@@ -15,18 +15,46 @@ Dispatch policy:
 from typing import Any, Optional, Tuple
 
 import torch
-from aiter.ops.mha import (
-    _flash_attn_backward,
-    _flash_attn_forward,
-    _flash_attn_varlen_backward,
-    _flash_attn_varlen_forward,
-)
-from aiter.ops.triton.attention.mha import (
-    _flash_attn_forward as _triton_flash_attn_forward,
-)
-from aiter.ops.triton.attention.mha_onekernel_bwd import flash_attn_onekernel_backward
 
+from primus_turbo.common.aiter_utils import (
+    check_aiter_version_once,
+    raise_aiter_missing,
+)
 from primus_turbo.pytorch.core.backend import KernelBackend
+
+_AITER_ATTN_KERNELS = None
+
+
+def _get_aiter_attn_kernels():
+    """Lazily import and cache the aiter attention kernels (see aiter_utils)."""
+    global _AITER_ATTN_KERNELS
+    if _AITER_ATTN_KERNELS is None:
+        try:
+            from aiter.ops.mha import (
+                _flash_attn_backward,
+                _flash_attn_forward,
+                _flash_attn_varlen_backward,
+                _flash_attn_varlen_forward,
+            )
+            from aiter.ops.triton.attention.mha import (
+                _flash_attn_forward as _triton_flash_attn_forward,
+            )
+            from aiter.ops.triton.attention.mha_onekernel_bwd import (
+                flash_attn_onekernel_backward as _triton_flash_attn_onekernel_backward,
+            )
+        except ImportError as exc:
+            raise_aiter_missing(exc)
+        check_aiter_version_once()
+        _AITER_ATTN_KERNELS = {
+            "flash_attn_forward": _flash_attn_forward,
+            "flash_attn_backward": _flash_attn_backward,
+            "flash_attn_varlen_forward": _flash_attn_varlen_forward,
+            "flash_attn_varlen_backward": _flash_attn_varlen_backward,
+            "triton_flash_attn_forward": _triton_flash_attn_forward,
+            "triton_flash_attn_onekernel_backward": _triton_flash_attn_onekernel_backward,
+        }
+    return _AITER_ATTN_KERNELS
+
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
@@ -117,7 +145,7 @@ class AttnFwdAiterBackend(KernelBackend):
             out = torch.empty((batch_size, seq_len, num_heads_qk, head_dim_v), dtype=q.dtype, device=q.device)
 
         if sink is None:
-            _, softmax_lse, S_dmask, rng_state = _flash_attn_forward(
+            _, softmax_lse, S_dmask, rng_state = _get_aiter_attn_kernels()["flash_attn_forward"](
                 q,
                 k,
                 v,
@@ -146,7 +174,9 @@ class AttnFwdAiterBackend(KernelBackend):
                 causal, window_size_left, window_size_right
             )
 
-            out, softmax_lse, S_dmask, philox_seed, philox_offset = _triton_flash_attn_forward(
+            out, softmax_lse, S_dmask, philox_seed, philox_offset = _get_aiter_attn_kernels()[
+                "triton_flash_attn_forward"
+            ](
                 q,
                 k,
                 v,
@@ -235,7 +265,7 @@ class AttnBwdAiterBackend(KernelBackend):
         qkv_format: Optional[str] = "bshd",
     ):
         if sink is None:
-            result = _flash_attn_backward(
+            result = _get_aiter_attn_kernels()["flash_attn_backward"](
                 dout,
                 q,
                 k,
@@ -268,7 +298,7 @@ class AttnBwdAiterBackend(KernelBackend):
             philox_seed = int(rng_state[0].item())
             philox_offset = int(rng_state[1].item())
 
-            result = flash_attn_onekernel_backward(
+            result = _get_aiter_attn_kernels()["triton_flash_attn_onekernel_backward"](
                 dout,
                 q,
                 k,
@@ -373,7 +403,16 @@ def _attention_aiter_forward_impl_fake(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, seq_len_q, num_heads_q, _ = q.shape
     _, _, _, head_dim_v = v.shape
-    out = torch.empty((batch_size, seq_len_q, num_heads_q, head_dim_v), dtype=q.dtype, device=q.device)
+    if qkv_format == "sbhd":
+        out = torch.empty(
+            (seq_len_q, batch_size, num_heads_q, head_dim_v), dtype=q.dtype, device=q.device
+        ).permute(1, 0, 2, 3)
+    elif qkv_format == "bhsd":
+        out = torch.empty(
+            (batch_size, num_heads_q, seq_len_q, head_dim_v), dtype=q.dtype, device=q.device
+        ).permute(0, 2, 1, 3)
+    else:
+        out = torch.empty((batch_size, seq_len_q, num_heads_q, head_dim_v), dtype=q.dtype, device=q.device)
     softmax_lse = torch.empty((batch_size, num_heads_q, seq_len_q), dtype=torch.float32, device=q.device)
     S_dmask = torch.empty((0,), dtype=q.dtype, device=q.device)
     rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
@@ -531,7 +570,7 @@ class AttnFwdAiterVarlenBackend(KernelBackend):
         return_lse: bool,
         return_softmax: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        out, softmax_lse, S_dmask, rng_state = _flash_attn_varlen_forward(
+        out, softmax_lse, S_dmask, rng_state = _get_aiter_attn_kernels()["flash_attn_varlen_forward"](
             q,
             k,
             v,
@@ -628,7 +667,7 @@ class AttnBwdAiterVarlenBackend(KernelBackend):
         is_v3_atomic_fp32: bool,
         how_v3_bf16_cvt: int,
     ):
-        _flash_attn_varlen_backward(
+        _get_aiter_attn_kernels()["flash_attn_varlen_backward"](
             dout,
             q,
             k,
