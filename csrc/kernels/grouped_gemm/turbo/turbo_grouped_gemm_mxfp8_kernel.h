@@ -393,9 +393,10 @@ template <typename AType, typename BType, typename CType, typename AccType = flo
 __global__
 __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4wave_persistent_kernel(
     const AType *a_ptr, const BType *b_ptr, const uint32_t *a_s_ptr, const uint32_t *b_s_ptr,
-    CType *c_ptr, const int64_t *group_lens_ptr, const int64_t *a_group_offs_ptr,
-    const int64_t *c_group_offs_ptr, const int32_t c_padding_align_mask, const int32_t group_num,
-    const uint32_t n, const uint32_t k, const int32_t grid_m, const int32_t grid_n) {
+    CType *c_ptr, const int64_t *group_lens_ptr, const int64_t *group_offs_ptr,
+    const int64_t *c_group_offs_ptr, const int32_t group_m_padding_align_size,
+    const int32_t group_num, const uint32_t n, const uint32_t k, const int32_t grid_m,
+    const int32_t grid_n) {
 #if !defined(__gfx950__)
     assert(false && "turbo_grouped_gemm_mxfp8 persistent kernel requires gfx950");
     return;
@@ -447,9 +448,9 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4w
         // group offsets) so compute_tile sees only resolved pointers — keeps
         // the i64 group offset chain out of the inner kernel's VGPR set.
         const uint32_t a_off_lo = __builtin_amdgcn_readfirstlane(
-            static_cast<uint32_t>(a_group_offs_ptr[group_id] & 0xffffffffULL));
+            static_cast<uint32_t>(group_offs_ptr[group_id] & 0xffffffffULL));
         const uint32_t a_off_hi = __builtin_amdgcn_readfirstlane(
-            static_cast<uint32_t>(static_cast<uint64_t>(a_group_offs_ptr[group_id]) >> 32));
+            static_cast<uint32_t>(static_cast<uint64_t>(group_offs_ptr[group_id]) >> 32));
         const int64_t a_group_offset =
             (static_cast<int64_t>(a_off_hi) << 32) | static_cast<int64_t>(a_off_lo);
 
@@ -460,11 +461,13 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4w
             b_s_ptr + (int64_t) group_id * (int64_t) n * (int64_t) scale_cols;
 
         // Output base + per-group input bound, branchless.  Caller guarantees
-        // c_group_offs_ptr is always valid (falls back to a_group_offs_ptr
-        // when output and input share the same layout).  c_padding_align_mask
-        // = 127 marks per-group-padded input (M_g_in must round to 128 so the
-        // preshuffled-scale SRD covers complete 16-row blocks); = 0 leaves
-        // M_g_in == M_g for the unpadded case.
+        // c_group_offs_ptr is always valid (falls back to group_offs_ptr
+        // when output and input share the same layout).
+        // group_m_padding_align_size = MXFP8_GROUP_M_PADDING_ALIGN_SIZE - 1 (= 31)
+        // marks per-group-padded input: M_g_in rounds M_g up to
+        // MXFP8_GROUP_M_PADDING_ALIGN_SIZE (= 32, matching the rowwise quant's
+        // per-group M padding) so the preshuffled-scale SRD covers complete
+        // padded blocks; = 0 leaves M_g_in == M_g for the unpadded case.
         const uint32_t c_off_lo = __builtin_amdgcn_readfirstlane(
             static_cast<uint32_t>(c_group_offs_ptr[group_id] & 0xffffffffULL));
         const uint32_t c_off_hi = __builtin_amdgcn_readfirstlane(
@@ -472,7 +475,7 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_256x256x128_16x16x128_4w
         const int64_t c_group_offset =
             (static_cast<int64_t>(c_off_hi) << 32) | static_cast<int64_t>(c_off_lo);
         CType        *c_grp_ptr = c_ptr + c_group_offset * (int64_t) n;
-        const int32_t M_g_in    = (M_g + c_padding_align_mask) & ~c_padding_align_mask;
+        const int32_t M_g_in    = (M_g + group_m_padding_align_size) & ~group_m_padding_align_size;
 
         turbo_grouped_gemm_mxfp8_compute_tile<GemmTile, AType, BType, CType>(
             tile, a_smem_tile, b_smem_tile, a_s_smem_tile, b_s_smem_tile, a_grp_ptr, b_grp_ptr,

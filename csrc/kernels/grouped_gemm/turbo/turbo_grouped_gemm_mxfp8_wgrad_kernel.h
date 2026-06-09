@@ -445,7 +445,7 @@ __global__
 __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_wgrad_256x256x128_16x16x128_4wave_persistent_kernel(
     const AType *lhs_ptr, const BType *rhs_ptr, const uint32_t *lhs_s_ptr,
     const uint32_t *rhs_s_ptr, CType *db_ptr, const int64_t *group_lens_ptr,
-    const int64_t *a_group_offs_ptr, const int32_t group_num, const uint32_t total_m,
+    const int64_t *group_offs_ptr, const int32_t group_num, const uint32_t total_m,
     const uint32_t n, const uint32_t k, const int32_t grid_n, const int32_t grid_k) {
 #if !defined(__gfx950__)
     assert(false && "turbo_grouped_gemm_mxfp8_wgrad persistent kernel requires gfx950");
@@ -502,9 +502,9 @@ __launch_bounds__(256, 1) void turbo_grouped_gemm_mxfp8_wgrad_256x256x128_16x16x
         // so inner can compute the tight per-tile SRD byte bound (a wide
         // bound page-faults near tensor end).
         const uint32_t off_lo = __builtin_amdgcn_readfirstlane(
-            static_cast<uint32_t>(a_group_offs_ptr[group_id] & 0xffffffffULL));
+            static_cast<uint32_t>(group_offs_ptr[group_id] & 0xffffffffULL));
         const uint32_t off_hi = __builtin_amdgcn_readfirstlane(
-            static_cast<uint32_t>(static_cast<uint64_t>(a_group_offs_ptr[group_id]) >> 32));
+            static_cast<uint32_t>(static_cast<uint64_t>(group_offs_ptr[group_id]) >> 32));
         const int64_t group_col_offset =
             (static_cast<int64_t>(off_hi) << 32) | static_cast<int64_t>(off_lo);
         const int64_t group_scale_offset = group_col_offset / 2;

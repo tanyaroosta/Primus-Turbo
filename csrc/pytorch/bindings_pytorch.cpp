@@ -56,16 +56,17 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "bool rowwise_use_2d_block, bool colwise_use_2d_block, "
           "bool shuffle_rowwise_scale=False, bool shuffle_rowwise=False, "
           "bool shuffle_colwise_scale=False, bool shuffle_colwise=False) -> Tensor[]");
-    m.def("quantize_mxfp8_dual_grouped(Tensor input, Tensor group_lens, Tensor group_offs, "
+    m.def("grouped_quantize_mxfp8_dual(Tensor input, Tensor group_lens, Tensor group_offs, "
           "ScalarType dest_dtype, "
           "bool rowwise_use_2d_block, bool colwise_use_2d_block, "
           "bool shuffle_rowwise_scale=False, bool shuffle_rowwise=False, "
           "bool shuffle_colwise_scale=False, bool shuffle_colwise=False) -> Tensor[]");
+    m.def("grouped_quantize_mxfp8(Tensor input, Tensor group_lens, Tensor group_offs, "
+          "ScalarType dest_dtype, int axis, "
+          "bool use_2d_block, bool shuffle_scale=False, bool shuffle_out=False) -> Tensor[]");
     m.def("quantize_mxfp8(Tensor input, ScalarType dest_dtype, int axis, "
           "int padding_align_size, "
           "bool use_2d_block, bool shuffle_scale=False, bool shuffle_out=False) -> Tensor[]");
-    m.def("quantize_mxfp8_dual_perg(Tensor input, ScalarType dest_dtype, "
-          "bool rowwise_use_2d_block, bool colwise_use_2d_block) -> Tensor[]");
 
     // ********* Shuffle *********
     m.def("shuffle_scale(Tensor scale, int[] layout) -> Tensor");
@@ -103,12 +104,13 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "Tensor group_lens, Tensor group_offs, bool transA, bool transB, "
           "ScalarType out_dtype, str granularity, bool pre_sync) -> Tensor");
     m.def("turbo_grouped_gemm_fp8(Tensor a, Tensor b, Tensor a_scales, Tensor b_scales, "
-          "Tensor group_lens, Tensor group_offs, Tensor? c_group_offs, "
-          "int total_m_out, bool transA, bool transB, "
-          "ScalarType out_dtype, str granularity, int grid_x_hint=0) -> Tensor");
+          "Tensor group_lens, Tensor group_offs_pad, Tensor? group_offs_out, "
+          "bool transA, bool transB, "
+          "ScalarType out_dtype, str granularity) -> Tensor");
     m.def("turbo_grouped_gemm_variable_k_fp8(Tensor lhs, Tensor lhs_scales, Tensor rhs, Tensor "
           "rhs_scales, "
-          "Tensor group_lens, Tensor group_offs, ScalarType out_dtype, str granularity) -> Tensor");
+          "Tensor group_lens, Tensor group_offs_pad, ScalarType out_dtype, str granularity) -> "
+          "Tensor");
     m.def("grouped_gemm_compute_offs(Tensor group_lens) -> Tensor");
 }
 
@@ -131,9 +133,9 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
 
     // ********* MXFP8 Quantization *********
     m.impl("quantize_mxfp8_dual", quantize_mxfp8_dual);
-    m.impl("quantize_mxfp8_dual_grouped", quantize_mxfp8_dual_grouped);
+    m.impl("grouped_quantize_mxfp8_dual", grouped_quantize_mxfp8_dual);
+    m.impl("grouped_quantize_mxfp8", grouped_quantize_mxfp8);
     m.impl("quantize_mxfp8", quantize_mxfp8);
-    m.impl("quantize_mxfp8_dual_perg", quantize_mxfp8_dual_perg);
 
     // ********* Shuffle *********
     m.impl("shuffle_scale", shuffle_scale_impl);
@@ -175,9 +177,9 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
 
     // ********* MXFP8 Quantization *********
     m.impl("quantize_mxfp8_dual", quantize_mxfp8_dual_meta);
-    m.impl("quantize_mxfp8_dual_grouped", quantize_mxfp8_dual_grouped_meta);
+    m.impl("grouped_quantize_mxfp8_dual", quantize_mxfp8_dual_grouped_meta);
+    m.impl("grouped_quantize_mxfp8", grouped_quantize_mxfp8_meta);
     m.impl("quantize_mxfp8", quantize_mxfp8_meta);
-    m.impl("quantize_mxfp8_dual_perg", quantize_mxfp8_dual_perg_meta);
 
     // ********* Shuffle *********
     m.impl("shuffle_scale", shuffle_scale_impl_meta);

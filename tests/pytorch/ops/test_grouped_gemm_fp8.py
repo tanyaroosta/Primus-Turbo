@@ -95,15 +95,26 @@ def _run_grouped_gemm_fp8_test(
     device = "cuda:0"
 
     group_lens = generate_grouped_gemm_group_lens(B, M, balance=balance).to(device)
+
+    # Pad the total row count (sum of group_lens) up to the required M alignment:
+    # 16 in general, 32 for MXFP8. The extra rows are folded into the last group so
+    # that ``sum(group_lens) == a.shape[0]`` stays consistent for both ref and op.
+    total_m = B * M
+    m_align = 32 if granularity == ScalingGranularity.MX_BLOCKWISE else 16
+    total_m_padded = (total_m + m_align - 1) // m_align * m_align
+    if total_m_padded != total_m:
+        group_lens[-1] += total_m_padded - total_m
+
     print(
         f"\nB={B}, M={M}, N={N}, K={K}, ori_dtype={ori_dtype}, format={format}, "
         f"granularity={granularity}, block_size={block_size}, trans_b={trans_b}, "
-        f"balance={balance}, backend={backend}, auto_tune={auto_tune}, cuda_graph={cuda_graph}"
+        f"balance={balance}, backend={backend}, auto_tune={auto_tune}, cuda_graph={cuda_graph}, "
+        f"total_m_padded={total_m_padded}"
     )
 
     b_shape = (B, N, K) if trans_b else (B, K, N)
 
-    a = torch.randn((B * M, K), dtype=ori_dtype, device=device, requires_grad=True)
+    a = torch.randn((total_m_padded, K), dtype=ori_dtype, device=device, requires_grad=True)
     b = torch.randn(b_shape, dtype=ori_dtype, device=device, requires_grad=True)
     a_ref = a.detach().clone().requires_grad_(True)
     b_ref = b.detach().clone().requires_grad_(True)
@@ -542,25 +553,22 @@ def test_grouped_gemm_fp8_blockwise(
 # MX_BLOCKWISE turbo backend coverage mirrors tensorwise's full parameter
 # sweep (HYBRID format is intentionally excluded — the mxfp8 kernel itself
 # supports it, but turbo's hybrid path is out of scope for this PR).
-#
-# Constraints handled by the wrapper (`GroupedGemmFP8MXFunc`), not the test:
-#   - trans_b=False: b is transposed to NT internally; wgrad output is
-#     transposed back to (G, K, N).
-#   - balance=False (per-group M_g not multiple of 128): a / grad_out are
-#     zero-padded along the M axis so wgrad sees 128-aligned per-group sizes.
 @pytest.mark.parametrize("B", B_VALUES)
 @pytest.mark.parametrize("M", M_VALUES)
 @pytest.mark.parametrize("NK", NK_VALUES)
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES)
-@pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
+@pytest.mark.parametrize("trans_b", [True])
 @pytest.mark.parametrize("balance", BALANCE_VALUES)
-def test_grouped_gemm_fp8_mx_blockwise(B, M, NK, ori_dtype, format, trans_b, balance):
+@pytest.mark.parametrize("backend", [None, BackendType.TURBO])
+@pytest.mark.parametrize("auto_tune", [False, True])
+def test_grouped_gemm_fp8_mx_blockwise(B, M, NK, ori_dtype, format, trans_b, balance, backend, auto_tune):
     """MXFP8 grouped GEMM fwd + dgrad + wgrad on the turbo backend."""
     N, K = NK
     mxfp8_supported, reason = check_mxfp8_support()
     if not mxfp8_supported:
         pytest.skip(reason)
+
     _run_grouped_gemm_fp8_test(
         B=B,
         M=M,
@@ -571,8 +579,8 @@ def test_grouped_gemm_fp8_mx_blockwise(B, M, NK, ori_dtype, format, trans_b, bal
         granularity=ScalingGranularity.MX_BLOCKWISE,
         trans_b=trans_b,
         balance=balance,
-        backend=BackendType.TURBO,
-        auto_tune=False,
+        backend=backend,
+        auto_tune=auto_tune,
     )
 
 

@@ -14,25 +14,25 @@ namespace primus_turbo::pytorch {
 // MX_BLOCKWISE NT launch.  Layout:
 //   A:        [total_M_in,  K]          FP8       (per-group-padded along M)
 //   B:        [group_num, N, K]         FP8
-//   C:        [total_M_out, N]          FP16/BF16 (unpadded; uses c_group_offs)
+//   C:        [total_M_out, N]          FP16/BF16 (unpadded; uses group_offs_out)
 //   a_scales: [total_M_in, K/32]        E8M0
 //   b_scales: [group_num, N, K/32]      E8M0
-//   group_lens [G] / group_offs [G+1]   int64    real per-group M + INPUT-row offsets
-//   c_group_offs (optional) [G+1] int64           OUTPUT-row offsets; default = group_offs
+//   group_lens [G] / group_offs_pad [G+1] int64   real per-group M + padded INPUT-row offsets
+//   group_offs_out (optional) [G+1] int64           OUTPUT-row offsets; default = group_offs_pad
 static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::Tensor &b,
                                        at::Tensor &b_scales, at::Tensor &group_lens,
-                                       at::Tensor                      &group_offs,
-                                       const c10::optional<at::Tensor> &c_group_offs,
-                                       int64_t total_m_out, const at::ScalarType out_dtype,
-                                       bool transA, bool transB, int64_t grid_x_hint) {
+                                       at::Tensor                      &group_offs_pad,
+                                       const c10::optional<at::Tensor> &group_offs_out,
+                                       const at::ScalarType out_dtype, bool transA, bool transB) {
     PRIMUS_TURBO_CHECK(a_scales.scalar_type() == at::kFloat8_e8m0fnu, "Scale A must be E8M0.");
     PRIMUS_TURBO_CHECK(b_scales.scalar_type() == at::kFloat8_e8m0fnu, "Scale B must be E8M0.");
     PRIMUS_TURBO_CHECK(a_scales.dim() == 2, "Scale A must be 2D [total_M_in, K/32].");
     PRIMUS_TURBO_CHECK(b_scales.dim() == 3, "Scale B must be 3D [group_num, N, K/32].");
     PRIMUS_TURBO_CHECK(group_lens.scalar_type() == at::kLong, "group_lens must be int64.");
-    PRIMUS_TURBO_CHECK(group_offs.scalar_type() == at::kLong, "group_offs must be int64.");
-    if (c_group_offs.has_value()) {
-        PRIMUS_TURBO_CHECK(c_group_offs->scalar_type() == at::kLong, "c_group_offs must be int64.");
+    PRIMUS_TURBO_CHECK(group_offs_pad.scalar_type() == at::kLong, "group_offs_pad must be int64.");
+    if (group_offs_out.has_value()) {
+        PRIMUS_TURBO_CHECK(group_offs_out->scalar_type() == at::kLong,
+                           "group_offs_out must be int64.");
     }
 
     PRIMUS_TURBO_CHECK(!transA && transB,
@@ -45,19 +45,14 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
     const int64_t k          = a.size(1);
     const int64_t group_num  = b.size(0);
     const int64_t n          = b.size(1);
-    // Default total_m_out to the input size (legacy behaviour: write to
-    // ``[total_m_in, N]``, no per-group padding compression).
-    if (total_m_out <= 0) {
-        total_m_out = total_m_in;
-    }
     PRIMUS_TURBO_CHECK(k == b.size(2), "K dimension mismatch between A and B.");
     PRIMUS_TURBO_CHECK(group_lens.numel() == group_num,
                        "group_lens.numel() must equal group_num (B.size(0)).");
-    PRIMUS_TURBO_CHECK(group_offs.numel() == group_num + 1,
-                       "group_offs.numel() must equal group_num + 1.");
-    if (c_group_offs.has_value()) {
-        PRIMUS_TURBO_CHECK(c_group_offs->numel() == group_num + 1,
-                           "c_group_offs.numel() must equal group_num + 1.");
+    PRIMUS_TURBO_CHECK(group_offs_pad.numel() == group_num + 1,
+                       "group_offs_pad.numel() must equal group_num + 1.");
+    if (group_offs_out.has_value()) {
+        PRIMUS_TURBO_CHECK(group_offs_out->numel() == group_num + 1,
+                           "group_offs_out.numel() must equal group_num + 1.");
     }
 
     PRIMUS_TURBO_CHECK(n % 16 == 0, "N must be multiple of 16.");
@@ -66,25 +61,14 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
     PRIMUS_TURBO_CHECK(total_m_in % 16 == 0,
                        "total_M_in must be multiple of 16 (per-group preshuffle alignment).");
 
-    at::Tensor c = at::empty({total_m_out, n}, torch::dtype(out_dtype).device(a.device()));
+    at::Tensor c = at::empty({total_m_in, n}, torch::dtype(out_dtype).device(a.device()));
 
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    // grid_x = max_g ceil(M_g / 256).  When the caller supplies a tight
-    // hint we use it; otherwise fall back to the pessimistic upper bound
-    // derivable from input metadata alone (no D2H sync of group_lens).
-    // Worst case: a single group holds all real rows, then per-group
-    // padding to MXFP8_PADDING_ALIGN_SIZE adds (group_num - 1)*ALIGN
-    // padding rows on top.
-    int32_t grid_x;
-    if (grid_x_hint > 0) {
-        grid_x = (int32_t) grid_x_hint;
-    } else {
-        constexpr int64_t ALIGN = primus_turbo::detail::MXFP8_GROUP_M_ALIGN;
-        const int64_t     total_m_upper =
-            ((int64_t) total_m_in + group_num * ALIGN + ALIGN - 1) / ALIGN * ALIGN;
-        grid_x = (int32_t) ((total_m_upper + 255) / 256);
-    }
+    constexpr int64_t ALIGN = primus_turbo::detail::MXFP8_GROUP_M_PADDING_ALIGN_SIZE;
+    const int64_t     total_m_upper =
+        ((int64_t) total_m_in + group_num * ALIGN + ALIGN - 1) / ALIGN * ALIGN;
+    int32_t grid_x = (int32_t) ((total_m_upper + 255) / 256);
 
     const size_t ws_size =
         primus_turbo::turbo_grouped_gemm_mxfp8_workspace_size(total_m_in, group_num, n, k);
@@ -105,16 +89,15 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
                     reinterpret_cast<const dtype::float8_e8m0 *>(a_scales.data_ptr());
                 params.b_scale_ptr =
                     reinterpret_cast<const dtype::float8_e8m0 *>(b_scales.data_ptr());
-                params.group_lens_ptr   = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
-                params.a_group_offs_ptr = reinterpret_cast<const int64_t *>(group_offs.data_ptr());
+                params.group_lens_ptr = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
+                params.group_offs_ptr =
+                    reinterpret_cast<const int64_t *>(group_offs_pad.data_ptr());
                 params.c_group_offs_ptr =
-                    c_group_offs.has_value()
-                        ? reinterpret_cast<const int64_t *>(c_group_offs->data_ptr())
-                        : reinterpret_cast<const int64_t *>(group_offs.data_ptr());
-                params.c_padding_align_mask =
-                    c_group_offs.has_value()
-                        ? (int32_t) (primus_turbo::detail::MXFP8_GROUP_M_ALIGN - 1)
-                        : 0;
+                    group_offs_out.has_value()
+                        ? reinterpret_cast<const int64_t *>(group_offs_out->data_ptr())
+                        : reinterpret_cast<const int64_t *>(group_offs_pad.data_ptr());
+                params.group_m_padding_align_size =
+                    group_offs_out.has_value() ? (int32_t) (ALIGN - 1) : 0;
                 params.group_num = (int32_t) group_num; params.total_m = (int32_t) total_m_in;
                 params.n = (int32_t) n; params.k = (int32_t) k;
                 params.workspace = workspace.data_ptr(); params.workspace_size = ws_size;
@@ -133,22 +116,22 @@ static at::Tensor launch_mxfp8_grouped(at::Tensor &a, at::Tensor &a_scales, at::
 // Output dB:    (G, N, K)
 static at::Tensor launch_mxfp8_grouped_wgrad(at::Tensor &lhs, at::Tensor &lhs_scales,
                                              at::Tensor &rhs, at::Tensor &rhs_scales,
-                                             at::Tensor &group_lens, at::Tensor &group_offs,
+                                             at::Tensor &group_lens, at::Tensor &group_offs_pad,
                                              const at::ScalarType out_dtype) {
     PRIMUS_TURBO_CHECK(lhs_scales.scalar_type() == at::kFloat8_e8m0fnu, "Scale LHS must be E8M0.");
     PRIMUS_TURBO_CHECK(rhs_scales.scalar_type() == at::kFloat8_e8m0fnu, "Scale RHS must be E8M0.");
     PRIMUS_TURBO_CHECK(lhs.dim() == 2, "LHS (dC^T) must be 2D [N, total_M].");
     PRIMUS_TURBO_CHECK(rhs.dim() == 2, "RHS (A^T)  must be 2D [K, total_M].");
     PRIMUS_TURBO_CHECK(group_lens.scalar_type() == at::kLong, "group_lens must be int64.");
-    PRIMUS_TURBO_CHECK(group_offs.scalar_type() == at::kLong, "group_offs must be int64.");
+    PRIMUS_TURBO_CHECK(group_offs_pad.scalar_type() == at::kLong, "group_offs_pad must be int64.");
 
     const int64_t n         = lhs.size(0);
     const int64_t total_m   = lhs.size(1);
     const int64_t k         = rhs.size(0);
     const int64_t group_num = group_lens.numel();
     PRIMUS_TURBO_CHECK(rhs.size(1) == total_m, "LHS and RHS must agree on total_M.");
-    PRIMUS_TURBO_CHECK(group_offs.numel() == group_num + 1,
-                       "group_offs.numel() must equal group_num + 1.");
+    PRIMUS_TURBO_CHECK(group_offs_pad.numel() == group_num + 1,
+                       "group_offs_pad.numel() must equal group_num + 1.");
     PRIMUS_TURBO_CHECK(n % 16 == 0, "N must be multiple of 16 (preshuffle row alignment).");
     PRIMUS_TURBO_CHECK(k % 16 == 0, "K must be multiple of 16 (preshuffle row alignment).");
     PRIMUS_TURBO_CHECK(total_m % 128 == 0,
@@ -178,8 +161,9 @@ static at::Tensor launch_mxfp8_grouped_wgrad(at::Tensor &lhs, at::Tensor &lhs_sc
                     reinterpret_cast<const dtype::float8_e8m0 *>(lhs_scales.data_ptr());
                 params.rhs_scale_ptr =
                     reinterpret_cast<const dtype::float8_e8m0 *>(rhs_scales.data_ptr());
-                params.group_lens_ptr   = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
-                params.a_group_offs_ptr = reinterpret_cast<const int64_t *>(group_offs.data_ptr());
+                params.group_lens_ptr = reinterpret_cast<const int64_t *>(group_lens.data_ptr());
+                params.group_offs_ptr =
+                    reinterpret_cast<const int64_t *>(group_offs_pad.data_ptr());
                 params.group_num = (int32_t) group_num; params.total_m = (int32_t) total_m;
                 params.n = (int32_t) n; params.k = (int32_t) k;
                 params.workspace = workspace.data_ptr(); params.workspace_size = ws_size;
@@ -196,11 +180,10 @@ static at::Tensor launch_mxfp8_grouped_wgrad(at::Tensor &lhs, at::Tensor &lhs_sc
 
 at::Tensor turbo_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
                                   at::Tensor &b_scales, at::Tensor &group_lens,
-                                  at::Tensor                      &group_offs,
-                                  const c10::optional<at::Tensor> &c_group_offs,
-                                  int64_t total_m_out, const bool transA, const bool transB,
-                                  at::ScalarType out_dtype, const std::string &granularity,
-                                  const int64_t grid_x_hint) {
+                                  at::Tensor                      &group_offs_pad,
+                                  const c10::optional<at::Tensor> &group_offs_out,
+                                  const bool transA, const bool transB, at::ScalarType out_dtype,
+                                  const std::string &granularity) {
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(a.scalar_type()), "A must be FP8.");
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(b.scalar_type()), "B must be FP8.");
     PRIMUS_TURBO_CHECK(is_16bit_floating_point_dtype(out_dtype), "out_dtype must be fp16 or bf16.");
@@ -210,8 +193,8 @@ at::Tensor turbo_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_sc
     PRIMUS_TURBO_CHECK(b_scales.is_contiguous(), "b_scales must be contiguous.");
 
     if (granularity == "MX_BLOCKWISE") {
-        return launch_mxfp8_grouped(a, a_scales, b, b_scales, group_lens, group_offs, c_group_offs,
-                                    total_m_out, out_dtype, transA, transB, grid_x_hint);
+        return launch_mxfp8_grouped(a, a_scales, b, b_scales, group_lens, group_offs_pad,
+                                    group_offs_out, out_dtype, transA, transB);
     }
 
     PRIMUS_TURBO_ERROR("turbo_grouped_gemm_fp8: unsupported granularity '" + granularity + "'.");
@@ -220,14 +203,11 @@ at::Tensor turbo_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_sc
 
 at::Tensor turbo_grouped_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
                                        at::Tensor &b_scales, at::Tensor &group_lens,
-                                       at::Tensor                      &group_offs,
-                                       const c10::optional<at::Tensor> &c_group_offs,
-                                       int64_t total_m_out, const bool transA, const bool transB,
-                                       at::ScalarType out_dtype, const std::string &granularity,
-                                       const int64_t grid_x_hint) {
-    (void) grid_x_hint;
-    (void) c_group_offs;
-    const int64_t total_m = total_m_out > 0 ? total_m_out : a.size(0);
+                                       at::Tensor                      &group_offs_pad,
+                                       const c10::optional<at::Tensor> &group_offs_out,
+                                       const bool transA, const bool transB,
+                                       at::ScalarType out_dtype, const std::string &granularity) {
+    const int64_t total_m = a.size(0);
     const int64_t n       = transB ? b.size(1) : b.size(2);
     return at::empty({total_m, n}, at::dtype(out_dtype).device(at::kMeta));
 }
@@ -236,7 +216,7 @@ at::Tensor turbo_grouped_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor 
 
 at::Tensor turbo_grouped_gemm_variable_k_fp8(at::Tensor &lhs, at::Tensor &lhs_scales,
                                              at::Tensor &rhs, at::Tensor &rhs_scales,
-                                             at::Tensor &group_lens, at::Tensor &group_offs,
+                                             at::Tensor &group_lens, at::Tensor &group_offs_pad,
                                              at::ScalarType     out_dtype,
                                              const std::string &granularity) {
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(lhs.scalar_type()), "LHS must be FP8.");
@@ -248,8 +228,8 @@ at::Tensor turbo_grouped_gemm_variable_k_fp8(at::Tensor &lhs, at::Tensor &lhs_sc
     PRIMUS_TURBO_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous.");
 
     if (granularity == "MX_BLOCKWISE") {
-        return launch_mxfp8_grouped_wgrad(lhs, lhs_scales, rhs, rhs_scales, group_lens, group_offs,
-                                          out_dtype);
+        return launch_mxfp8_grouped_wgrad(lhs, lhs_scales, rhs, rhs_scales, group_lens,
+                                          group_offs_pad, out_dtype);
     }
     PRIMUS_TURBO_ERROR("turbo_grouped_gemm_variable_k_fp8: unsupported granularity '" +
                        granularity + "'.");
@@ -258,7 +238,8 @@ at::Tensor turbo_grouped_gemm_variable_k_fp8(at::Tensor &lhs, at::Tensor &lhs_sc
 
 at::Tensor turbo_grouped_gemm_variable_k_fp8_meta(at::Tensor &lhs, at::Tensor &lhs_scales,
                                                   at::Tensor &rhs, at::Tensor &rhs_scales,
-                                                  at::Tensor &group_lens, at::Tensor &group_offs,
+                                                  at::Tensor        &group_lens,
+                                                  at::Tensor        &group_offs_pad,
                                                   at::ScalarType     out_dtype,
                                                   const std::string &granularity) {
     const int64_t n         = lhs.size(0);

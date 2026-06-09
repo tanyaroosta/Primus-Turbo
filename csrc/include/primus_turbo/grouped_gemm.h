@@ -116,12 +116,12 @@ template <typename AType, typename BType, typename CType> struct TurboGroupedGem
 
     // Per-group real-row count and starting offset in the input layout.
     // Padding rows beyond ``group_lens_ptr[g]`` are not visited.
-    const int64_t *group_lens_ptr   = nullptr; // [group_num]
-    const int64_t *a_group_offs_ptr = nullptr; // [group_num+1]
+    const int64_t *group_lens_ptr = nullptr; // [group_num]
+    const int64_t *group_offs_ptr = nullptr; // [group_num+1]
 
     // Output-row offsets (always non-null; launcher must fall back to
-    // a_group_offs_ptr when the unpadded-input case is intended).  When
-    // distinct from a_group_offs_ptr, the GEMM writes group g starting at
+    // group_offs_ptr when the unpadded-input case is intended).  When
+    // distinct from group_offs_ptr, the GEMM writes group g starting at
     // ``c_group_offs_ptr[g]`` (unpadded layout), allowing padded inputs to
     // be compressed away as part of the store.
     const int64_t *c_group_offs_ptr = nullptr; // [group_num+1]
@@ -133,15 +133,14 @@ template <typename AType, typename BType, typename CType> struct TurboGroupedGem
     // Branchless on the kernel side; lets the outer kernel resolve
     // c_group_offs_ptr unconditionally, removing a per-tile null-check
     // and the duplicate i64 split-load chain that came with it.
-    int32_t c_padding_align_mask = 0;
+    int32_t group_m_padding_align_size = 0;
 
     int32_t group_num = 0;
     int32_t total_m   = 0; // total INPUT rows (a's first dim)
     int32_t n         = 0;
     int32_t k         = 0;
 
-    // Tight per-group tile-M upper bound: max_g ceil(M_g / 256).  Padding
-    // tiles are not safe (~0.025% intermittent race), so this must match.
+    // Tight per-group tile-M upper bound: max_g ceil(M_g / 256).
     int32_t grid_x = 0;
 
     void       *workspace      = nullptr;
@@ -171,8 +170,8 @@ template <typename AType, typename BType, typename CType> struct TurboGroupedGem
     const dtype::float8_e8m0 *lhs_scale_ptr = nullptr; // (N, total_M/32)
     const dtype::float8_e8m0 *rhs_scale_ptr = nullptr; // (K, total_M/32)
 
-    const int64_t *group_lens_ptr   = nullptr; // [group_num]
-    const int64_t *a_group_offs_ptr = nullptr; // [group_num+1]
+    const int64_t *group_lens_ptr = nullptr; // [group_num]
+    const int64_t *group_offs_ptr = nullptr; // [group_num+1]
 
     int32_t group_num = 0;
     int32_t total_m   = 0;

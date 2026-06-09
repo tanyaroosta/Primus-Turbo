@@ -426,10 +426,12 @@ class GroupedGEMMFP8TurboBackend(KernelBackend):
         supported &= (a.dtype, b.dtype, out_dtype) in GroupedGEMMFP8TurboBackend.SUPPORTED_DTYPES
         supported &= granularity in GroupedGEMMFP8TurboBackend.SUPPORTED_GRANULARITIES
         supported &= not trans_a and trans_b
+
         total_m = a.shape[0]
-        n = b.shape[-2] if trans_b else b.shape[-1]
+        n = b.shape[-2]
         k = a.shape[1]
         supported &= total_m % 16 == 0 and n % 16 == 0 and k % 128 == 0 and k >= 384
+
         return supported
 
     @staticmethod
@@ -445,9 +447,7 @@ class GroupedGEMMFP8TurboBackend(KernelBackend):
         out_dtype: torch.dtype,
         granularity: ScalingGranularity,
         num_cu: int | None,
-        c_group_offs: torch.Tensor | None = None,
-        total_m_out: int = 0,
-        grid_x_hint: int = 0,
+        group_offs_out: torch.Tensor | None = None,
         **kwargs,
     ):
         return torch.ops.primus_turbo_cpp_extension.turbo_grouped_gemm_fp8(
@@ -457,13 +457,11 @@ class GroupedGEMMFP8TurboBackend(KernelBackend):
             b_scales,
             group_lens,
             group_offs,
-            c_group_offs,
-            int(total_m_out),
+            group_offs_out,
             trans_a,
             trans_b,
             out_dtype,
             granularity.name,
-            int(grid_x_hint),
         )
 
 
@@ -708,6 +706,9 @@ def grouped_gemm_fp8_impl(
     a_scales: torch.Tensor,
     b_scales: torch.Tensor,
     group_lens: torch.Tensor,
+    # For non-MX paths these are the real/unpadded offsets (input == output layout);
+    # for MX_BLOCKWISE the caller passes the per-group-padded offsets
+    # with the tight output offsets given separately via ``group_offs_out``.
     group_offs: torch.Tensor,
     trans_a: bool,
     trans_b: bool,
@@ -716,9 +717,7 @@ def grouped_gemm_fp8_impl(
     num_cu: int | None,
     default_backend: int,
     maybe_pre_sync: bool = False,
-    c_group_offs: torch.Tensor | None = None,
-    total_m_out: int = 0,
-    grid_x_hint: int = 0,
+    group_offs_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     default_backend_enum = BackendType(default_backend)
     user_backend_enum = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
@@ -737,9 +736,7 @@ def grouped_gemm_fp8_impl(
         granularity=granularity_enum,
         num_cu=num_cu,
         maybe_pre_sync=maybe_pre_sync,
-        c_group_offs=c_group_offs,
-        total_m_out=total_m_out,
-        grid_x_hint=grid_x_hint,
+        group_offs_out=group_offs_out,
     )
 
     return GroupedGEMMFP8KernelDispatcher.dispatch(default_backend_enum, user_backend_enum, **kwargs)
@@ -802,9 +799,7 @@ def grouped_gemm_fp8_impl_meta(
     num_cu: int | None,
     default_backend: int,
     maybe_pre_sync: bool = False,
-    c_group_offs: torch.Tensor | None = None,
-    total_m_out: int = 0,
-    grid_x_hint: int = 0,
+    group_offs_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"
     assert b.dim() == 3, f"b must be 3D, got {b.shape}"
@@ -817,8 +812,6 @@ def grouped_gemm_fp8_impl_meta(
     assert trans_a == False, "Only trans_a=False is supported."
 
     m = a.shape[1] if trans_a else a.shape[0]
-    if total_m_out > 0:
-        m = total_m_out
     n = b.shape[-2] if trans_b else b.shape[-1]
     return torch.empty((m, n), device=a.device, dtype=out_dtype)
 
