@@ -431,6 +431,7 @@ def compile_mxfp8_gemm_8w(
     BLOCK_M: int = 256,
     BLOCK_N: int = 256,
     GROUP_M: int = 4,
+    group_n: int = 0,  # 0 = 1D GROUP_M swizzle; >0 = 2D N-band (big-N L2 reuse)
     num_xcd: int = 8,
     waves_per_eu: int = 2,
     b_preshuffled: bool = False,
@@ -501,17 +502,12 @@ def compile_mxfp8_gemm_8w(
         wave_m = wave_id // 4
         wave_n = wave_id % 4
         # GROUP_M super-block swizzle + XCD-aware remap for per-XCD L2 reuse
-        # (mirrors the tensorwise NT kernel; plain divmod = GROUP_M=1, num_xcd=1).
+        # (mirrors the tensorwise NT kernel). group_n=0 is the 1D GROUP_M super-row
+        # swizzle (bit-identical to the prior inline divmod); group_n>0 is the 2D
+        # N-band (big-N L2 reuse: cuts the B re-stream). See _mx_tn_block_mn.
         num_pid_m = ceildiv(c_m, BLOCK_M)
         pid = _xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
-        num_pid_in_group = GROUP_M * n_blocks
-        group_id = pid // num_pid_in_group
-        pid_in_group = pid % num_pid_in_group
-        first_pid_m = group_id * GROUP_M
-        remaining_m = num_pid_m - first_pid_m
-        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
-        block_m = first_pid_m + (pid_in_group % group_size_m)
-        block_n = pid_in_group // group_size_m
+        block_m, block_n = _mx_tn_block_mn(pid, num_pid_m, n_blocks, GROUP_M, group_n)
 
         A0_gl_offset = (block_m * BLOCK_M) * K
         A1_gl_offset = (block_m * BLOCK_M + LDS_BLOCK_M) * K
@@ -1458,7 +1454,7 @@ _BLOCK_M = 256
 _BLOCK_N = 256
 _N_TILES_A = _BLOCK_M // 64  # A-scale preshuffle fanout (per-wave sub-tiles)
 
-_MXFP8_LAUNCH_CACHE: dict = {}  # (K, BLOCK_M, GROUP_M, num_xcd) -> launch_gemm
+_MXFP8_LAUNCH_CACHE: dict = {}  # (K, BLOCK_M, GROUP_M, num_xcd, layout, group_n) -> launch_gemm
 _COMPILED_MXFP8_CACHE: dict = {}  # (id(launch), shapes/dtypes/ints) -> compiled
 
 # Per-shape NT autotune candidates: (BLOCK_M, GROUP_M, num_xcd). BLOCK_N fixed 256.
@@ -1494,7 +1490,7 @@ _MX_NN_TN_AGPR = 64
 # the load latency better. Bit-exact vs vmcnt=2 (same numerics, pure schedule) +
 # det-verified; NN big-N 0.911->0.939, TN big-N 0.778->0.801, TN big-K 0.774->0.784.
 _MX_VMCNT = 3
-_MXFP8_AUTOTUNE_CACHE: dict = {}  # (M,N,K,out_dtype,layout) -> (BLOCK_M, GROUP_M, num_xcd)
+_MXFP8_AUTOTUNE_CACHE: dict = {}  # (M,N,K,out_dtype,layout) -> (BLOCK_M, GROUP_M, num_xcd, group_n)
 
 
 def _as_i8_flat(t: torch.Tensor) -> torch.Tensor:
@@ -1547,12 +1543,33 @@ def _mx_tn_gn(N):
     return 8 if N >= 16384 else 0
 
 
-def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0):
-    lk = (K, bm, gm, xcd, layout, _mx_tn_gn(N) if layout == "tn" else 0)
+def _mx_nt_gn_cands(N):
+    """NT 2D N-band candidate widths for the autotune stage-2 sweep. gn=0 (no band)
+    is always measured in stage 1, so the final pick can never regress. Only offer
+    a band when there are >= 2*gn 256-col N-blocks (else the band can't create the
+    cross-tile B reuse it exists for). Measured winners are shape-dependent (7B
+    GateUp gn16, 70B Down gn16, 70B QKV gn4, 70B GateUp gn0), so we let the
+    per-shape bench pick rather than a single heuristic. Set env MX_DISABLE_NT_GN
+    to force the 1D swizzle (A/B baseline)."""
+    import os
+
+    if os.environ.get("MX_DISABLE_NT_GN"):
+        return []
+    n_blocks = (N + _BLOCK_N - 1) // _BLOCK_N
+    return [g for g in (4, 8, 16) if n_blocks >= 2 * g]
+
+
+def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0, gn=0):
+    # NT: gn is the autotuned 2D N-band width (0 = 1D swizzle). TN: keep the fixed
+    # _mx_tn_gn(N) heuristic (its gn autotune is a separate follow-up). NN: no band.
+    eff_gn = gn if layout == "nt" else (_mx_tn_gn(N) if layout == "tn" else 0)
+    lk = (K, bm, gm, xcd, layout, eff_gn)
     launch = _MXFP8_LAUNCH_CACHE.get(lk)
     if launch is None:
         if layout == "nt":  # NT kernel: plain-load path, no scale-prefetch / asm knobs
-            launch = _LAYOUT_COMPILE[layout](K=K, BLOCK_M=bm, BLOCK_N=_BLOCK_N, GROUP_M=gm, num_xcd=xcd)
+            launch = _LAYOUT_COMPILE[layout](
+                K=K, BLOCK_M=bm, BLOCK_N=_BLOCK_N, GROUP_M=gm, group_n=eff_gn, num_xcd=xcd
+            )
         elif layout == "nn":
             # NN winner: opsel scale byte-pack (fewer scale VMEM loads) + asm B tr8
             # + agpr. pack supersedes the 1-deep prefetch (it already cuts the scale
@@ -1595,33 +1612,37 @@ def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0):
 
 def _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout="nt"):
     """First-call micro-bench of the candidates for (M,N,K,layout); cache the
-    fastest cfg by shape. Returns (BLOCK_M, GROUP_M, num_xcd). Each candidate is
-    compiled, finite-checked, then timed (2 warmup + 20 iter); the A-scale
-    preshuffle fanout (n_tiles_a = BLOCK_M//64) differs per candidate so a_sp is
-    rebuilt for each. NN/TN candidates fold the fixed scale-delivery combo into
-    _get_mxfp8_launch, so only the tile (BM/GM/XCD) is swept."""
+    fastest cfg by shape. Returns (BLOCK_M, GROUP_M, num_xcd, group_n). Each
+    candidate is compiled, finite-checked, then timed (2 warmup + 20 iter); the
+    A-scale preshuffle fanout (n_tiles_a = BLOCK_M//64) differs per candidate so
+    a_sp is rebuilt for each. NN/TN candidates fold the fixed scale-delivery combo
+    into _get_mxfp8_launch, so only the tile (BM/GM/XCD) is swept.
+
+    Two-stage for NT: stage 1 picks (BM,GM,XCD) at group_n=0 (1D swizzle); stage 2
+    fixes that tile and sweeps the 2D N-band width group_n. gn=0 is measured in
+    stage 1, so the staged pick can never regress vs the old (gn-less) NT path —
+    it only captures the big-/mid-N L2-reuse win on shapes where a band helps."""
     key = (M, N, K, out_dtype, layout)
     cached = _MXFP8_AUTOTUNE_CACHE.get(key)
     if cached is not None:
         return cached
     cands = _MXFP8_NT_CANDIDATES if layout == "nt" else _MXFP8_NN_TN_CANDIDATES
     stream = torch.cuda.current_stream()
-    best_us = float("inf")
-    best = None
     pack = _mx_pack(K) if layout in ("nn", "tn") else 1  # NN/TN use opsel scale byte-pack
-    for bm, gm, xcd in cands:
+
+    def _time_cfg(bm, gm, xcd, gn):
         try:
             if pack > 1:
                 a_sp = preshuffle_scale_pack(a_sc_u8, K, bm // 64, pack).reshape(-1)
             else:
                 a_sp = preshuffle_scale(a_sc_u8, K, bm // 64).reshape(-1)
-            launch = _get_mxfp8_launch(K, bm, gm, xcd, layout, N)
+            launch = _get_mxfp8_launch(K, bm, gm, xcd, layout, N, gn)
             args = (a8, b8, out_view, a_sp, b_sp, M, N, stream)
             c = _get_compiled_mxfp8(launch, args)
             c(*args)
             torch.cuda.synchronize()
             if not torch.isfinite(out_view.reshape(-1)[:1024].float()).all().item():
-                continue
+                return float("inf")
             for _ in range(2):
                 c(*args)
             torch.cuda.synchronize()
@@ -1632,14 +1653,42 @@ def _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout=
                 c(*args)
             e1.record()
             torch.cuda.synchronize()
-            us = e0.elapsed_time(e1) * 1000.0 / 20
-            if us < best_us:
-                best_us = us
-                best = (bm, gm, xcd)
+            return e0.elapsed_time(e1) * 1000.0 / 20
         except Exception:
-            continue
+            return float("inf")
+
+    # Stage 1: best (BLOCK_M, GROUP_M, num_xcd) at group_n=0 (1D GROUP_M swizzle).
+    best_us = float("inf")
+    best = None
+    for bm, gm, xcd in cands:
+        us = _time_cfg(bm, gm, xcd, 0)
+        if us < best_us:
+            best_us = us
+            best = (bm, gm, xcd, 0)
     if best is None:
-        best = (_BLOCK_M, 4, 8)  # fall back to the always-valid 256/g4/x8
+        best = (_BLOCK_M, 4, 8, 0)  # fall back to the always-valid 256/g4/x8
+    # Stage 2 (NT only): fix the winning tile, sweep the 2D N-band width. The win is
+    # real but small and tile-coupled — direct 200-iter probing shows ~+4% on
+    # 70B_QKV (N=10240) and <1% (noise) elsewhere — so the single-shot 20-iter
+    # micro-bench is too coarse to resolve it: take the MIN of several reps (the
+    # fastest sample is the least contention-contaminated) and re-measure the gn=0
+    # baseline the same way for a fair comparison. A band is adopted only if it
+    # clears a 1.5% margin over gn=0 -> no-regression by construction, keeps only
+    # the genuine L2-reuse wins (e.g. 70B_QKV gn=8) and drops the noise ties.
+    gn_cands = _mx_nt_gn_cands(N) if layout == "nt" else []
+    if gn_cands:
+        bm, gm, xcd, _ = best
+
+        def _robust(gn):
+            return min(_time_cfg(bm, gm, xcd, gn) for _ in range(4))
+
+        gn0_us = _robust(0)  # re-measured gn=0 baseline (same estimator as the bands)
+        bgn, bus = 0, gn0_us
+        for gn in gn_cands:
+            us = _robust(gn)
+            if us < bus and us < gn0_us * 0.985:
+                bgn, bus = gn, us
+        best = (bm, gm, xcd, bgn)
     _MXFP8_AUTOTUNE_CACHE[key] = best
     return best
 
@@ -1729,12 +1778,12 @@ def gemm_mxfp8_flydsl_kernel(
     # BLOCK_M), caches the winner by (M,N,K,layout). The A-scale preshuffle fanout
     # (n_tiles_a = BLOCK_M//64) depends on the chosen BLOCK_M, so a_sp is built
     # AFTER the cfg is known.
-    bm, gm, xcd = _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout)
+    bm, gm, xcd, gn = _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout)
     if pack > 1:
         a_sp = preshuffle_scale_pack(a_sc_u8, K, bm // 64, pack).reshape(-1)
     else:
         a_sp = preshuffle_scale(a_sc_u8, K, bm // 64).reshape(-1)
-    launch = _get_mxfp8_launch(K, bm, gm, xcd, layout, N)
+    launch = _get_mxfp8_launch(K, bm, gm, xcd, layout, N, gn)
     args = (a8, b8, out_view, a_sp, b_sp, M, N, torch.cuda.current_stream())
     _get_compiled_mxfp8(launch, args)(*args)
     return out.t().contiguous() if trans_c else out
