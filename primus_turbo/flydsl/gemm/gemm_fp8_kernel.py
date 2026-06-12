@@ -1282,7 +1282,7 @@ def gemm_fp8_tensorwise_flydsl_kernel(
         args = (
             _as_i8_flat(a),
             _as_i8_flat(b),
-            out.contiguous().view(-1),
+            out.contiguous(),  # 2D: shape packs int32; StoreCPerTensor re-bases C via i64
             a_scale_v,
             b_scale_v,
             M,
@@ -1310,7 +1310,7 @@ def gemm_fp8_tensorwise_flydsl_kernel(
         args = (
             _as_i8_flat(a),
             _as_i8_flat(b),
-            out.contiguous().view(-1),
+            out.contiguous(),  # 2D: shape packs int32; StoreCPerTensor re-bases C via i64
             a_scale_v,
             b_scale_v,
             M,
@@ -1333,7 +1333,7 @@ def gemm_fp8_tensorwise_flydsl_kernel(
         args = (
             _as_i8_flat(a),
             _as_i8_flat(b),
-            out.contiguous().view(-1),
+            out.contiguous(),  # 2D: shape packs int32; StoreCPerTensor re-bases C via i64
             a_scale_v,
             b_scale_v,
             M,

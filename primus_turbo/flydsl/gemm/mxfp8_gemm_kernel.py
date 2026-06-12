@@ -309,7 +309,14 @@ class ScaleS2R:
 
 
 class StoreCPlain:
-    """Plain FP32 accumulator -> BF16 store (no scaling; scales folded in MMA)."""
+    """Plain FP32 accumulator -> BF16 store (no scaling; scales folded in MMA).
+
+    int64-safe: the output buffer is re-based per workgroup at its row band
+    (byte base = base_row * c_cols * 2 computed in the 64-bit ``index`` type),
+    so a single 32-bit buffer offset only spans that band — handling outputs
+    whose flat M*N exceeds 2^31 / 4GB (mirrors Triton's ptr + offset.to(int64)).
+    C is passed as a 2D [M, N] tensor so its shape packs within int32.
+    """
 
     def __init__(self, C, c_rows, c_cols, c_idx_fn, n_tiles_a, n_tiles_b):
         self.c_rows = c_rows
@@ -318,30 +325,45 @@ class StoreCPlain:
         self.c_idx_fn = c_idx_fn
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
-        c_nbytes = c_rows * c_cols * 2  # BFloat16
-        gC = fx.rocdl.make_buffer_tensor(C, max_size=False, num_records_bytes=c_nbytes)
-        self.c_div = fx.logical_divide(gC, fx.make_layout(1, 1))
-        self.out_atom_1 = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), fx.BFloat16)
-        self.reg_bf16_1 = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.BFloat16)
-
-    def _store_bf16(self, value_bf16, c_index):
-        fx.memref_store_vec(Vec.filled(1, value_bf16, fx.BFloat16), self.reg_bf16_1)
-        fx.copy(self.out_atom_1, self.reg_bf16_1, fx.slice(self.c_div, (None, fx.Int32(c_index))))
+        self.c_base = buffer_ops.extract_base_index(C)  # index = byte base address
 
     def store(self, c_frag, base_row, base_col):
-        from flydsl.expr import arith
-
+        # Re-base at row band [base_row, c_rows): all 64-bit arithmetic in `index`.
+        two = arith.index(2)  # bf16 = 2 bytes
+        cols_i = arith.index_cast(T.index, self.c_cols)
+        row_i = arith.index_cast(T.index, base_row)
+        rows_i = arith.index_cast(T.index, self.c_rows)
+        # Clamp the band base to [0, c_rows]: a partial/fully-OOB tile (base_row >=
+        # c_rows, e.g. the +LDS_BLOCK_M sub-store of a non-multiple last row tile)
+        # must NOT base the buffer past the tensor end. With row_c==c_rows the band
+        # has 0 records so every store is dropped (OOB), matching the old
+        # whole-tensor-buffer behaviour; a partial tile keeps the exact remaining so
+        # rows past c_rows drop while valid rows write.
+        row_c = arith.minui(row_i, rows_i)
+        band_base = self.c_base + row_c * cols_i * two
+        # num_records clamped to the 32-bit SRD field (0xFFFFFFFF): the first tile's
+        # remaining can be the whole >4GB tensor and would wrap the field otherwise.
+        nrec = arith.minui((rows_i - row_c) * cols_i * two, arith.index(0xFFFFFFFF))
+        # create_buffer_resource_from_addr -> inttoptr needs a signless i64, not index.
+        band_base_i64 = arith.index_cast(T.i64, band_base)
+        rsrc = buffer_ops.create_buffer_resource_from_addr(band_base_i64, num_records_bytes=nrec)
         for ti in range_constexpr(self.n_tiles_a):
-            row = base_row + ti * 16 + (self.lane_id // 16) * 4
+            row_local = ti * 16 + (self.lane_id // 16) * 4  # relative to base_row
             for tj in range_constexpr(self.n_tiles_b):
                 col = base_col + tj * 16 + self.lane_id % 16
                 col_valid = col < self.c_cols
-                oob = fx.Int32(self.c_rows * self.c_cols)
                 vec_f32 = Vec(c_frag[self.c_idx_fn(ti, tj)])
                 for i in range_constexpr(4):
                     val = vec_f32[i].to(fx.BFloat16)
-                    c_index = (row + i) * self.c_cols + col
-                    self._store_bf16(val, arith.select(col_valid, c_index, oob))
+                    # byte offset within band (<= BLOCK_M*c_cols*2, fits i32)
+                    off = ((row_local + i) * self.c_cols + col) * 2
+                    buffer_ops.buffer_store(
+                        val,
+                        rsrc,
+                        off,
+                        mask=col_valid,
+                        offset_is_bytes=True,
+                    )
 
 
 def _xcd_remap_pid(pid, total_pids, num_xcd):
@@ -1598,7 +1620,7 @@ def _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout=
             c = _get_compiled_mxfp8(launch, args)
             c(*args)
             torch.cuda.synchronize()
-            if not torch.isfinite(out_view[:1024].float()).all().item():
+            if not torch.isfinite(out_view.reshape(-1)[:1024].float()).all().item():
                 continue
             for _ in range(2):
                 c(*args)
@@ -1698,7 +1720,10 @@ def gemm_mxfp8_flydsl_kernel(
     out = torch.empty((M, N), dtype=out_dtype, device=a.device)
     a8 = _as_i8_flat(a)
     b8 = _as_i8_flat(b)
-    out_view = out.contiguous().view(-1)
+    # Pass C as 2D [M, N] (NOT flat): FlyDSL packs each shape dim as int32, so a 1D
+    # [M*N] view overflows when M*N > 2^31. StoreCPlain addresses C via its i64 base
+    # (extract_base_index) + per-tile re-basing, so the 2D shape is only metadata.
+    out_view = out
 
     # Per-shape cfg: first call benches the candidates (rebuilding a_sp per
     # BLOCK_M), caches the winner by (M,N,K,layout). The A-scale preshuffle fanout

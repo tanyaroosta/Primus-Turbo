@@ -184,39 +184,44 @@ class StoreCPerTensor:
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
         self.out_ty = out_ty
-        c_nbytes = c_rows * c_cols * 2  # bf16 / fp16 output = 2 bytes
-        gC = fx.rocdl.make_buffer_tensor(C, max_size=False, num_records_bytes=c_nbytes)
+        # C addressed via i64 per-tile re-basing (handles M*N > 2^31 / >4GB output);
+        # pass C as 2D so its shape packs within int32. See StoreCPlain (mxfp8).
+        self.c_base = _buffer_ops.extract_base_index(C)  # index = byte base address
         gSA = fx.rocdl.make_buffer_tensor(A_scale, max_size=False, num_records_bytes=4)  # 1 fp32
         gSB = fx.rocdl.make_buffer_tensor(B_scale, max_size=False, num_records_bytes=4)  # 1 fp32
-        self.c_div = fx.logical_divide(gC, fx.make_layout(1, 1))
         self.sa_div = fx.logical_divide(gSA, fx.make_layout(1, 1))
         self.sb_div = fx.logical_divide(gSB, fx.make_layout(1, 1))
         self.scale_atom_1 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
         self.reg_f32_1 = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Float32)
-        self.out_atom_1 = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), out_ty)
-        self.reg_out_1 = fx.make_rmem_tensor(fx.make_layout(1, 1), out_ty)
 
     def _load_scalar(self, div):
         fx.copy(self.scale_atom_1, fx.slice(div, (None, fx.Int32(0))), self.reg_f32_1)
         return Vec(fx.memref_load_vec(self.reg_f32_1))[0]
 
-    def _store_one(self, value, c_index):
-        fx.memref_store_vec(Vec.filled(1, value, self.out_ty), self.reg_out_1)
-        fx.copy(self.out_atom_1, self.reg_out_1, fx.slice(self.c_div, (None, fx.Int32(c_index))))
-
     def store(self, c_frag, base_row, base_col):
         scale = self._load_scalar(self.sa_div) * self._load_scalar(self.sb_div)
+        # Re-base output buffer at this workgroup's row band (64-bit `index` arith).
+        two = arith.index(2)  # bf16/fp16 = 2 bytes
+        cols_i = arith.index_cast(T.index, self.c_cols)
+        row_i = arith.index_cast(T.index, base_row)
+        rows_i = arith.index_cast(T.index, self.c_rows)
+        # Clamp band base to [0, c_rows] so a partial/fully-OOB last row tile never
+        # bases the buffer past the tensor end (row_c==c_rows -> 0 records -> drop).
+        row_c = arith.minui(row_i, rows_i)
+        band_base = self.c_base + row_c * cols_i * two
+        nrec = arith.minui((rows_i - row_c) * cols_i * two, arith.index(0xFFFFFFFF))
+        band_base_i64 = arith.index_cast(T.i64, band_base)
+        rsrc = _buffer_ops.create_buffer_resource_from_addr(band_base_i64, num_records_bytes=nrec)
         for ti in range_constexpr(self.n_tiles_a):
-            row = base_row + ti * 16 + (self.lane_id // 16) * 4
+            row_local = ti * 16 + (self.lane_id // 16) * 4  # relative to base_row
             for tj in range_constexpr(self.n_tiles_b):
                 col = base_col + tj * 16 + self.lane_id % 16
                 col_valid = col < self.c_cols
-                oob = fx.Int32(self.c_rows * self.c_cols)
                 vec_f32 = Vec(c_frag[self.c_idx_fn(ti, tj)])
                 for i in range_constexpr(4):
                     scaled = (vec_f32[i] * scale).to(self.out_ty)
-                    c_index = (row + i) * self.c_cols + col
-                    self._store_one(scaled, arith.select(col_valid, c_index, oob))
+                    off = ((row_local + i) * self.c_cols + col) * 2  # i32-small within band
+                    _buffer_ops.buffer_store(scaled, rsrc, off, mask=col_valid, offset_is_bytes=True)
 
 
 def _a_tail_mask_vec(lane_id, r):

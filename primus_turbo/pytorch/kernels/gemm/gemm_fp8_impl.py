@@ -383,6 +383,13 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
                 n = b.shape[0] if trans_b else b.shape[1]
             supported &= (k % 128 == 0) and (k >= 256)
             supported &= (m % 64 == 0) and (n % 256 == 0)
+            # The output C is addressed via StoreCPlain's i64 per-tile re-basing, so
+            # M*N may exceed 2^31 / 4GB. Inputs a/b are still passed as flat 1D
+            # buffers (G2SLoader), so their numel must stay < 2^31 until G2SLoader is
+            # also int64-rebased; oversized inputs decline here -> dispatcher falls
+            # back. (TODO: drop entirely once G2SLoader is int64-rebased.)
+            INT32_MAX = 2**31
+            supported &= (m * k < INT32_MAX) and (n * k < INT32_MAX)
             return supported
 
         # TENSORWISE
