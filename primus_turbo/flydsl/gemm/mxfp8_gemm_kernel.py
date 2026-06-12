@@ -1,0 +1,1715 @@
+###############################################################################
+# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""8-wave MXFP8 matmul (per-1x32 E8M0 block scaling) for AMD CDNA4 (gfx950).
+
+Derived from ``kernels/fp8_gemm_8wave.py`` (tensorwise FP8). The structural
+difference vs the tensorwise kernel:
+
+  * tensorwise applies a single per-row (A) / per-col (B) FP32 scale in the
+    epilogue, with the MFMA run un-scaled (identity scale operand).
+  * mxfp8 carries a per-32-element-K-block E8M0 scale that MUST be fed to the
+    ``v_mfma_scale_f32_16x16x128_f8f6f4`` instruction per K-iteration. The
+    epilogue therefore becomes a plain FP32->BF16 store (all scaling already
+    folded into the accumulator by the MMA).
+
+Scale operand semantics (gfx950): the MMA takes one i32 scale per operand,
+holding 4 packed E8M0 bytes -- one byte per 32-K block. A single
+16x16x128 MFMA spans K=128 == 4 micro-blocks, so exactly one i32 scale per
+(row/col tile, K-iteration).
+
+Scale tensor layout expected by this kernel (passed pre-packed from host):
+  A_scale: int32 [M, K // 128]   (each i32 == 4 consecutive E8M0 bytes of a row)
+  B_scale: int32 [N, K // 128]
+i.e. the raw uint8 E8M0 [DIM, K//32] viewed little-endian as int32.
+"""
+
+import torch
+
+# isort: off
+# Shared fp8 GEMM primitives are vendored in primus_turbo/flydsl/utils/gemm_helper.py
+# (landed with the tensorwise FlyDSL backend, #356). They must be importable as
+# module globals (@flyc.kernel needs them as globals, not closure cells).
+#   * G2SLoader carries the per-wave LDS ``chunk_stride``, so the TN bank-spread
+#     writer is just ``G2SLoader(..., chunk_stride=_LDS_CS)`` (no separate subclass).
+#   * S2RLoaderTr is the unified wave-coop ds_read_b64_tr_b8 transpose loader
+#     serving NN-B / TN-A / TN-B (operand picked by ``tile_stride``); mxfp8 reuses
+#     it unchanged since the scale operands are layout-invariant (a property of the
+#     MFMA, not the data load), so ScaleS2R/ScaleBComb stay as-is.
+from primus_turbo.flydsl.utils.gemm_helper import (
+    G2SLoader,
+    S2RLoader,
+    S2RLoaderTr,
+    ceildiv,
+    compute_global_swizzle,
+    compute_global_swizzle_nn,
+    make_fp8_buffer_tensor,
+    wait_barrier,
+)
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm as _llvm
+from flydsl.expr import arith, buffer_ops, const_expr, range_constexpr, rocdl
+from flydsl.expr.arith import _to_raw as _raw
+from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
+
+# isort: on
+
+
+def _asm_mma_scale_do(a, b, c, sa, sb, opsel):
+    """Inline-asm v_mfma_scale_f32_16x16x128_f8f6f4 (scaled MFMA). Mirrors the
+    tensorwise _asm_mma_do but for the SCALED instruction with per-block E8M0 scale
+    operands + opsel byte-select. ``=&v`` early-clobber VGPR accumulator (dst forced
+    disjoint from srcA/srcB -> no acc-clobber, deterministic; the hand-asm ``=a``
+    AGPR-accum form is the known mxfp8 garbage dead end). Being opaque to the
+    backend it co-schedules with the asm ds_read_b64_tr_b8 A/B loads (the intrinsic
+    MFMA's auto-scheduling fights the opaque asm tr8 -> the asm-A craters; this
+    pairs them). opsel (0..3) selects which packed E8M0 byte: op_sel = low bit,
+    op_sel_hi = high bit (verified against the compiled ISA)."""
+    v4f32 = ir.VectorType.get([4], ir.F32Type.get())
+    lo = opsel & 1
+    hi = (opsel >> 1) & 1
+    osel = f"op_sel:[{lo},{lo},0] op_sel_hi:[{hi},{hi},0]"
+    cons = "=&v,v,v,0,v,v"  # VGPR early-clobber accum (=a AGPR-accum is a scaled-MFMA dead end)
+    op = _llvm.InlineAsmOp(
+        res=v4f32,
+        operands_=[_raw(a), _raw(b), _raw(c), _raw(sa), _raw(sb)],
+        asm_string=f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, $0, $4, $5 {osel}",
+        constraints=cons,
+        has_side_effects=False,
+    )
+    return Vec(op.result)
+
+
+def preshuffle_scale(e8m0_u8, K, n_tiles):
+    """Host-side E8M0 scale pre-shuffle for the mxfp8 8-wave kernel.
+
+    ``n_tiles`` = the per-wave sub-tile fan-out the kernel loads together in one
+    vectorized dword{n_tiles} (A: BLOCK_M//64, B: BLOCK_N//128).
+
+    Input : uint8 [DIM, K//32] row-major E8M0 (DIM multiple of 16*n_tiles).
+    Output: int32 [DIM//(16*n_tiles), K//128, 64, n_tiles] where
+        SP[grp, k, lane, s] = broadcast( scale[grp*16*n_tiles + s*16 + lane%16,
+                                               4k + lane//16] )
+    so a wave reads its ``n_tiles`` sub-tile scales for (grp, k) as one coalesced
+    vector load of ``n_tiles`` contiguous dwords per lane, directly usable as the
+    MFMA scale operand (opsel==0 reads byte 0; broadcast => byte-position safe).
+    Byte-packing the n_tiles into one dword regressed (extract ALU on the
+    load->MFMA dep chain); the bottleneck is VMEM-unit occupancy, not traffic.
+    """
+    import torch
+
+    DIM, Kb = e8m0_u8.shape
+    assert Kb == K // 32 and K % 128 == 0
+    assert DIM % (16 * n_tiles) == 0, f"DIM={DIM} must be multiple of {16 * n_tiles}"
+    K128 = K // 128
+    G = DIM // (16 * n_tiles)
+    s = e8m0_u8.reshape(G, n_tiles, 16, K128, 4)  # [grp, s, r, k, g]
+    s = s.permute(0, 3, 4, 2, 1).reshape(G, K128, 64, n_tiles)  # [grp,k,g,r,s] -> one copy
+    # broadcast each E8M0 byte into all 4 bytes of the dword: for s in [0,255],
+    # s*0x01010101 == s|(s<<8)|(s<<16)|(s<<24) but in ONE kernel (vs 6).
+    return s.to(torch.int32).mul_(0x01010101)
+
+
+_B_COMB_COLIDX_CACHE: dict = {}  # device -> [256] gather index (col256 = wn*32 + OFF[si] + r)
+
+
+def _b_comb_colidx(device):
+    """Cached column-gather index for preshuffle_scale_b_comb. Constant (shape-
+    independent: always the 256-col bijection), so build once per device on the
+    GPU instead of materializing torch.arange on CPU + syncing every call."""
+    ci = _B_COMB_COLIDX_CACHE.get(device)
+    if ci is None:
+        wn = torch.arange(4, device=device).view(4, 1, 1)
+        r = torch.arange(16, device=device).view(1, 1, 16)
+        off = torch.tensor([0, 16, 128, 144], device=device).view(1, 4, 1)
+        ci = (wn * 32 + off + r).reshape(-1)  # [wn, si, r] flattened
+        _B_COMB_COLIDX_CACHE[device] = ci
+    return ci
+
+
+def preshuffle_scale_b_comb(e8m0_u8, K):
+    """Combined-B E8M0 pre-shuffle: pack BOTH N-regions' (b0,b1) 4 sub-tiles for a
+    wave into one dword{4}, so the kernel issues a single dwordx4 for all B scales
+    per K-iter (vs two loads). Requires N % 256 == 0.
+
+    A wave's 4 B sub-tiles sit at cols c+{0,16,128,144} (b0: 0,16; b1: 128,144),
+    c = block_n*256 + wave_n*32. Output int32 [N//64, K//128, 64, 4]:
+        SP[grp, k, lane, s] = broadcast( scale[c + OFF[s] + lane%16, 4k + lane//16] )
+    grp = block_n*4 + wave_n;  OFF = [0,16,128,144].
+    """
+    import torch
+
+    N, Kb = e8m0_u8.shape
+    assert Kb == K // 32 and K % 128 == 0 and N % 256 == 0
+    K128 = K // 128
+    colidx = _b_comb_colidx(e8m0_u8.device)  # cached GPU index (no per-call CPU arange/sync)
+    s = e8m0_u8.reshape(N // 256, 256, K128, 4)  # [nblk, col256, k, g]
+    g = s[:, colidx, :, :].reshape(N // 256, 4, 4, 16, K128, 4)  # [nblk, wn, si, r, k, g]
+    g = g.permute(0, 1, 4, 5, 3, 2).reshape(N // 64, K128, 64, 4)  # grp=nblk*4+wn, lane=g*16+r
+    # broadcast E8M0 byte into the dword (see preshuffle_scale): one kernel, not 6.
+    return g.to(torch.int32).mul_(0x01010101)
+
+
+def preshuffle_scale_pack(e8m0_u8, K, n_tiles, pack):
+    """Byte-PACKED A-scale preshuffle: identical lane layout to ``preshuffle_scale``
+    but instead of broadcasting one E8M0 byte into all 4 dword bytes, pack ``pack``
+    consecutive K-iters' scales into bytes 0..pack-1 of the i32. The kernel then
+    loads one i32 per ``pack`` K-iters and the MMA at K-iter k uses opsel=k%pack to
+    select byte (k%pack) -> pack-fold fewer scale VMEM transactions. Output int32
+    [DIM//(16*n_tiles), K//(128*pack), 64, n_tiles]. pack in {1,2,4}; pack=1 ==
+    broadcast (preshuffle_scale). Requires (K//128) % pack == 0."""
+    import torch
+
+    DIM, Kb = e8m0_u8.shape
+    assert Kb == K // 32 and K % 128 == 0
+    K128 = K // 128
+    assert K128 % pack == 0, f"K_ITERS={K128} must be a multiple of pack={pack}"
+    G = DIM // (16 * n_tiles)
+    s = e8m0_u8.reshape(G, n_tiles, 16, K128, 4).permute(0, 3, 4, 2, 1)  # [grp,k,g,r,s]
+    s = s.reshape(G, K128 // pack, pack, 64, n_tiles)  # [grp, kg, j, lane, s]
+    out = torch.zeros(G, K128 // pack, 64, n_tiles, dtype=torch.int32, device=e8m0_u8.device)
+    for j in range(pack):  # byte j = K-iter kg*pack + j (read via opsel=j)
+        out |= s[:, :, j].to(torch.int32) << (8 * j)
+    return out
+
+
+def preshuffle_scale_b_comb_pack(e8m0_u8, K, pack):
+    """Byte-PACKED combined-B scale preshuffle (see preshuffle_scale_pack +
+    preshuffle_scale_b_comb). Output int32 [N//64, K//(128*pack), 64, 4]."""
+    import torch
+
+    N, Kb = e8m0_u8.shape
+    assert Kb == K // 32 and K % 128 == 0 and N % 256 == 0
+    K128 = K // 128
+    assert K128 % pack == 0, f"K_ITERS={K128} must be a multiple of pack={pack}"
+    colidx = _b_comb_colidx(e8m0_u8.device)
+    s = e8m0_u8.reshape(N // 256, 256, K128, 4)
+    g = s[:, colidx, :, :].reshape(N // 256, 4, 4, 16, K128, 4)  # [nblk,wn,si,r,k,g]
+    g = g.permute(0, 1, 4, 5, 3, 2).reshape(N // 64, K128, 64, 4)  # [grp,k,lane,s]
+    g = g.reshape(N // 64, K128 // pack, pack, 64, 4)  # [grp, kg, j, lane, s]
+    out = torch.zeros(N // 64, K128 // pack, 64, 4, dtype=torch.int32, device=e8m0_u8.device)
+    for j in range(pack):
+        out |= g[:, :, j].to(torch.int32) << (8 * j)
+    return out
+
+
+class ScaleBComb:
+    """Combined B scale loader (pairs with ``preshuffle_scale_b_comb``).
+
+    One dwordx4 per lane returns [s0,s1,s2,s3]; (s0,s1)=b0 sub-tiles, (s2,s3)=b1.
+    """
+
+    def __init__(self, sp_tensor, dim, K, pack=1):
+        self.K128 = K // (128 * pack)  # number of K-groups (pack K-iters per i32)
+        self.lane = fx.thread_idx.x % 64
+        nbytes = (dim // 64) * self.K128 * 64 * 4 * 4  # int32 records
+        self.rsrc = buffer_ops.create_buffer_resource(sp_tensor, max_size=False, num_records_bytes=nbytes)
+
+    def load(self, base, k):
+        """base: sb_base0 (b0 region col base). Returns 4 i32 (b0:0,1  b1:2,3)."""
+        grp = (base // 256) * 4 + (base % 256) // 32
+        idx = ((grp * self.K128 + k) * 64 + self.lane) * 4
+        v = Vec(buffer_ops.buffer_load(self.rsrc, idx, vec_width=4, dtype=T.i32))
+        return [v[i].ir_value() for i in range_constexpr(4)]
+
+
+class MfmaScale16x16x128:
+    """16x16x128 f8f6f4 MFMA with per-block E8M0 scale operands.
+
+    Mirrors ``Mfma16x16x128`` but routes through the raw rocdl intrinsic so
+    the (scale_a, scale_b) i32 operands can be supplied per call.
+    """
+
+    def __init__(self, n_tiles_a, n_tiles_b, asm_mma=False):
+        self.res_ty = Vec.make_type(4, fx.Float32)
+        self.zero_value = Vec.filled(4, 0.0, fx.Float32)
+        self.n_tiles_a = n_tiles_a
+        self.n_tiles_b = n_tiles_b
+        # asm_mma: route through the inline-asm scaled MFMA (opaque, =&v early-clobber
+        # accum) so it co-schedules with the asm ds_read_b64_tr_b8 A/B tr8 loads.
+        # opsel selects which of the i32 scale operand's 4 E8M0 bytes the MMA reads
+        # (0..3). The broadcast preshuffle puts the same byte in all 4 so opsel=0 is
+        # safe; the byte-PACKED preshuffle puts `pack` consecutive K-iters' scales
+        # in bytes 0..pack-1, so one loaded i32 serves `pack` MMAs at opsel=k%pack
+        # -> pack-fold fewer scale loads. Set per K-iter by the kernel; default 0.
+        self.opsel = 0
+        self.asm_mma = asm_mma
+
+    def idx(self, i, j):
+        return i * self.n_tiles_b + j
+
+    def _do_mma(self, a, b, c, sa, sb):
+        # operand order: a, b, c, cbsz, blgp, opsel_a, scale_a, opsel_b, scale_b
+        if self.asm_mma:  # inline-asm scaled MFMA (co-schedules with asm tr8 loads)
+            return _asm_mma_scale_do(a, b, c, sa, sb, self.opsel)
+        return rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            self.res_ty,
+            [a, b, c, 0, 0, self.opsel, sa, self.opsel, sb],
+        )
+
+    def call(self, a, b, c, sa, sb):
+        assert len(a) == self.n_tiles_a
+        assert len(b) == self.n_tiles_b
+        assert len(c) == self.n_tiles_a * self.n_tiles_b
+        assert len(sa) == self.n_tiles_a
+        assert len(sb) == self.n_tiles_b
+
+        for i in range_constexpr(self.n_tiles_a):
+            for j in range_constexpr(self.n_tiles_b):
+                c[self.idx(i, j)] = self._do_mma(a[i], b[j], c[self.idx(i, j)], sa[i], sb[j])
+        return c
+
+    def call_one(self, a, b, c, i, j, sa, sb):
+        return self._do_mma(a[i], b[j], c[self.idx(i, j)], sa[i], sb[j])
+
+
+class ScaleS2R:
+    """Per-lane E8M0 scale loader for v_mfma_scale_f32_16x16x128 (preshuffled).
+
+    The 16x16x128 MFMA distributes K=128 so lane ``(g, r)`` with
+    ``g = lane//16`` (0..3) and ``r = lane%16`` holds the A/B data for matrix
+    row/col ``r`` and the 32-K micro-block ``g``. With opsel==0 the hardware
+    samples byte 0 of each lane's scale operand, so lane ``(g, r)`` just needs
+    ``scale[r, 4k+g]`` in a register.
+
+    To make that a single fully-coalesced dword load with no per-lane ALU, the
+    host pre-shuffles the raw E8M0 [DIM, K//32] into
+
+        SP[rt, k, lane] = broadcast_u8_to_u32( scale[rt*16 + lane%16, 4k + lane//16] )
+
+    laid out int32 [DIM//16, K//128, 64]. For row-tile ``rt`` and K-iter ``k``
+    the 64 lanes of a wave read 64 contiguous dwords. See ``preshuffle_scale``.
+    """
+
+    def __init__(self, sp_tensor, dim, K, n_tiles, pack=1):
+        self.K128 = K // (128 * pack)  # number of K-groups (pack K-iters per i32)
+        self.n_tiles = n_tiles
+        self.group_span = 16 * n_tiles
+        self.lane = fx.thread_idx.x % 64  # == (lane//16)*16 + lane%16
+        nbytes = (dim // self.group_span) * self.K128 * 64 * n_tiles * 4  # int32 records
+        self.rsrc = buffer_ops.create_buffer_resource(sp_tensor, max_size=False, num_records_bytes=nbytes)
+
+    def load(self, base, k):
+        """base: runtime global row/col base for this (region, wave). Returns n_tiles i32.
+
+        One vectorized dword{n_tiles} load: the n_tiles sub-tile scales for this
+        wave at (group, k) are contiguous per lane (see ``preshuffle_scale``).
+        """
+        grp = base // self.group_span
+        idx = ((grp * self.K128 + k) * 64 + self.lane) * self.n_tiles
+        v = Vec(buffer_ops.buffer_load(self.rsrc, idx, vec_width=self.n_tiles, dtype=T.i32))
+        return [v[i].ir_value() for i in range_constexpr(self.n_tiles)]
+
+
+class StoreCPlain:
+    """Plain FP32 accumulator -> BF16 store (no scaling; scales folded in MMA)."""
+
+    def __init__(self, C, c_rows, c_cols, c_idx_fn, n_tiles_a, n_tiles_b):
+        self.c_rows = c_rows
+        self.c_cols = c_cols
+        self.lane_id = fx.thread_idx.x % 64
+        self.c_idx_fn = c_idx_fn
+        self.n_tiles_a = n_tiles_a
+        self.n_tiles_b = n_tiles_b
+        c_nbytes = c_rows * c_cols * 2  # BFloat16
+        gC = fx.rocdl.make_buffer_tensor(C, max_size=False, num_records_bytes=c_nbytes)
+        self.c_div = fx.logical_divide(gC, fx.make_layout(1, 1))
+        self.out_atom_1 = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), fx.BFloat16)
+        self.reg_bf16_1 = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.BFloat16)
+
+    def _store_bf16(self, value_bf16, c_index):
+        fx.memref_store_vec(Vec.filled(1, value_bf16, fx.BFloat16), self.reg_bf16_1)
+        fx.copy(self.out_atom_1, self.reg_bf16_1, fx.slice(self.c_div, (None, fx.Int32(c_index))))
+
+    def store(self, c_frag, base_row, base_col):
+        from flydsl.expr import arith
+
+        for ti in range_constexpr(self.n_tiles_a):
+            row = base_row + ti * 16 + (self.lane_id // 16) * 4
+            for tj in range_constexpr(self.n_tiles_b):
+                col = base_col + tj * 16 + self.lane_id % 16
+                col_valid = col < self.c_cols
+                oob = fx.Int32(self.c_rows * self.c_cols)
+                vec_f32 = Vec(c_frag[self.c_idx_fn(ti, tj)])
+                for i in range_constexpr(4):
+                    val = vec_f32[i].to(fx.BFloat16)
+                    c_index = (row + i) * self.c_cols + col
+                    self._store_bf16(val, arith.select(col_valid, c_index, oob))
+
+
+def _xcd_remap_pid(pid, total_pids, num_xcd):
+    """XCD-aware PID remap (gathers same-XCD WGs into contiguous logical tiles so
+    the GROUP_M super-block L2 reuse lands within one XCD's private L2). Mirror of
+    the tensorwise NT kernel's remap. ``num_xcd <= 1`` disables."""
+    if num_xcd <= 1:
+        return pid
+    per_xcd = total_pids // num_xcd
+    rem = total_pids - per_xcd * num_xcd
+    xcd = pid % num_xcd
+    local = pid // num_xcd
+    offset = xcd * per_xcd + arith.select(xcd < rem, xcd, rem)
+    return offset + local
+
+
+def _mx_tn_block_mn(pid, num_pid_m, n_blocks, GM, GN):
+    """Tile-id -> (block_m, block_n). GN==0: 1D GROUP_M super-row swizzle (block_m
+    inner). GN>0: 2D band — N split into width-GN bands, GROUP_M 1D inside each
+    band, so A[block_m] is reused GN x and B[block_n] reused GROUP_M x and the
+    working set (GM*A_slab + GN*B_slab) stays L2-resident, cutting the big-N B
+    re-stream. Bijection for any shape. Plain-Python (GN branch resolved at trace
+    time). Port of the tensorwise TN swizzle."""
+    if GN > 0:
+        band_tiles = num_pid_m * GN
+        band = pid // band_tiles
+        pid_in_band = pid % band_tiles
+        band_n0 = band * GN
+        rem_n = n_blocks - band_n0
+        band_w = arith.select(rem_n < GN, rem_n, fx.Int32(GN))
+        nig = GM * band_w
+        gid = pid_in_band // nig
+        pig = pid_in_band % nig
+        fpm = gid * GM
+        rem_m = num_pid_m - fpm
+        gsm = arith.select(rem_m < GM, rem_m, fx.Int32(GM))
+        return fpm + (pig % gsm), band_n0 + (pig // gsm)
+    nig = GM * n_blocks
+    gid = pid // nig
+    pig = pid % nig
+    fpm = gid * GM
+    rem_m = num_pid_m - fpm
+    gsm = arith.select(rem_m < GM, rem_m, fx.Int32(GM))
+    return fpm + (pig % gsm), pig // gsm
+
+
+def _mx_value_attrs(waves_per_eu, agpr_alloc=0):
+    """Kernel value_attrs. ``agpr_alloc`` > 0 adds an ``amdgpu-agpr-alloc 0,N``
+    passthrough so the inline-asm ds_read_b64_tr_b8 ``=v`` constraint has an AGPR
+    budget (compiler-decide AGPR=0 + inline asm -> nan) and the asm tr8 register
+    pressure can spill to AGPR instead of scratch.
+    """
+    d = {"rocdl.waves_per_eu": waves_per_eu, "rocdl.flat_work_group_size": "512,512"}
+    pt = []
+    if agpr_alloc > 0:
+        pt.append(["amdgpu-agpr-alloc", f"0,{agpr_alloc}"])
+    if pt:
+        d["passthrough"] = pt
+    return d
+
+
+def compile_mxfp8_gemm_8w(
+    *,
+    K: int,
+    BLOCK_M: int = 256,
+    BLOCK_N: int = 256,
+    GROUP_M: int = 4,
+    num_xcd: int = 8,
+    waves_per_eu: int = 2,
+    b_preshuffled: bool = False,
+):
+    BLOCK_K = 128
+    assert GROUP_M >= 1
+
+    assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    assert K % BLOCK_K == 0
+
+    K_ITERS = K // BLOCK_K
+
+    N_TILES_A = BLOCK_M // 64
+    N_TILES_B = BLOCK_N // 128
+    N_ACCUMS = N_TILES_A * N_TILES_B
+    assert N_ACCUMS > 0
+
+    LDS_BLOCK_M = BLOCK_M // 2
+    LDS_BLOCK_N = BLOCK_N // 2
+
+    N_LDS_STEPS_A = LDS_BLOCK_M // 64
+    N_LDS_STEPS_B = LDS_BLOCK_N // 64
+    N_LDS_ROUNDS = max(N_LDS_STEPS_A, N_LDS_STEPS_B)
+
+    a_lds_size = LDS_BLOCK_M * BLOCK_K
+    b_lds_size = LDS_BLOCK_N * BLOCK_K
+
+    # scale-tile fanout per MFMA wrapper call (A sub-tiles / B sub-tiles per wave).
+    SA_TILES = N_TILES_A
+
+    @fx.struct
+    class SharedStorage:
+        A_lds_cur_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_cur_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_next_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_next_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        B_lds_cur_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_cur_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_next_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_next_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_gemm(
+        A: fx.Tensor,
+        B_T: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+    ):
+        F8_IR_t = fx.Float8E4M3FN.ir_type
+
+        n_blocks = ceildiv(c_n, BLOCK_N)
+
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        a_cur0 = lds.A_lds_cur_0
+        a_cur1 = lds.A_lds_cur_1
+        a_next0 = lds.A_lds_next_0
+        a_next1 = lds.A_lds_next_1
+        b_cur0 = lds.B_lds_cur_0
+        b_cur1 = lds.B_lds_cur_1
+        b_next0 = lds.B_lds_next_0
+        b_next1 = lds.B_lds_next_1
+
+        lane_id = fx.thread_idx.x % 64
+        wave_id = fx.thread_idx.x // 64
+        wave_m = wave_id // 4
+        wave_n = wave_id % 4
+        # GROUP_M super-block swizzle + XCD-aware remap for per-XCD L2 reuse
+        # (mirrors the tensorwise NT kernel; plain divmod = GROUP_M=1, num_xcd=1).
+        num_pid_m = ceildiv(c_m, BLOCK_M)
+        pid = _xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
+        num_pid_in_group = GROUP_M * n_blocks
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        remaining_m = num_pid_m - first_pid_m
+        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
+        block_m = first_pid_m + (pid_in_group % group_size_m)
+        block_n = pid_in_group // group_size_m
+
+        A0_gl_offset = (block_m * BLOCK_M) * K
+        A1_gl_offset = (block_m * BLOCK_M + LDS_BLOCK_M) * K
+        B_K_STEP = (2 * 1024) if b_preshuffled else BLOCK_K
+        B0_gl_offset = (block_n * BLOCK_N) * K
+        B1_gl_offset = (block_n * BLOCK_N + LDS_BLOCK_N) * K
+
+        gA = make_fp8_buffer_tensor(A, F8_IR_t)
+        gB = make_fp8_buffer_tensor(B_T, F8_IR_t)
+        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
+        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+
+        gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+        gl_off_b = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=b_preshuffled)
+
+        mfma = MfmaScale16x16x128(N_TILES_A, N_TILES_B)
+
+        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
+        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
+        a_s2r = S2RLoader(wave_m, N_TILES_A)
+        b_s2r = S2RLoader(wave_n, N_TILES_B)
+
+        sa_s2r = ScaleS2R(A_scale, c_m, K, SA_TILES)
+        sb_s2r = ScaleBComb(B_scale, c_n, K)  # one dwordx4 = b0+b1 scales
+        store_c = StoreCPlain(C, c_m, c_n, mfma.idx, N_TILES_A, N_TILES_B)
+
+        # Global row/col bases for the two M / N regions (region1 = +LDS half).
+        wave_m_offset = wave_m * (N_TILES_A * 16)
+        wave_n_offset = wave_n * (N_TILES_B * 16)
+        sa_base0 = fx.Int32(block_m * BLOCK_M + wave_m_offset)
+        sa_base1 = sa_base0 + fx.Int32(LDS_BLOCK_M)
+        sb_base0 = fx.Int32(block_n * BLOCK_N + wave_n_offset)
+
+        # 2x2 config of accumulators
+        c00_frag = [mfma.zero_value] * N_ACCUMS
+        c01_frag = [mfma.zero_value] * N_ACCUMS
+        c10_frag = [mfma.zero_value] * N_ACCUMS
+        c11_frag = [mfma.zero_value] * N_ACCUMS
+
+        b_g2s.load(b_cur0, B0_gl_offset + 0 * B_K_STEP)
+        a_g2s.load(a_cur0, A0_gl_offset + 0 * BLOCK_K)
+        b_g2s.load(b_cur1, B1_gl_offset + 0 * B_K_STEP)
+        a_g2s.load(a_cur1, A1_gl_offset + 0 * BLOCK_K)
+
+        if wave_m == 1:
+            rocdl.s_barrier()
+
+        wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+        b_g2s.load(b_next0, B0_gl_offset + 1 * B_K_STEP)
+        a_g2s.load(a_next0, A0_gl_offset + 1 * BLOCK_K)
+        b_g2s.load(b_next1, B1_gl_offset + 1 * B_K_STEP)
+
+        wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+
+        # 1-deep scale prefetch (2-deep spills: V=256 maxed, register pressure
+        # dominated the latency-hiding benefit). Pre-load k=0, prefetch k+1, scale
+        # loads distributed across barrier sections.
+        sa0 = sa_s2r.load(sa_base0, 0)
+        sa1 = sa_s2r.load(sa_base1, 0)
+        sb_all = sb_s2r.load(sb_base0, 0)
+        sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+        for k in range_constexpr(K_ITERS - 2):
+            sa0n = sa_s2r.load(sa_base0, k + 1)
+
+            b0_frag = b_s2r.load(b_cur0, preshuffled=b_preshuffled)
+            a0_frag = a_s2r.load(a_cur0)
+            a_g2s.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            b1_frag = b_s2r.load(b_cur1, preshuffled=b_preshuffled)
+            b_g2s.load(b_cur0, B0_gl_offset + (k + 2) * B_K_STEP)
+            sb_alln = sb_s2r.load(sb_base0, k + 1)  # one dwordx4 = both B regions
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            a1_frag = a_s2r.load(a_cur1)
+            a_g2s.load(a_cur0, A0_gl_offset + (k + 2) * BLOCK_K)
+            sa1n = sa_s2r.load(sa_base1, k + 1)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            b_g2s.load(b_cur1, B1_gl_offset + (k + 2) * B_K_STEP)
+            wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+            rocdl.s_setprio(1)
+            c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            a_cur0, a_next0 = a_next0, a_cur0
+            a_cur1, a_next1 = a_next1, a_cur1
+            b_cur0, b_next0 = b_next0, b_cur0
+            b_cur1, b_next1 = b_next1, b_cur1
+            sa0, sa1 = sa0n, sa1n
+            sb_all = sb_alln
+            sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+        # Step k = K_ITERS - 2 (sa*/sb* hold scales[K_ITERS-2]; prefetch last iter)
+        k = K_ITERS - 2
+        sa0n = sa_s2r.load(sa_base0, K_ITERS - 1)
+        sa1n = sa_s2r.load(sa_base1, K_ITERS - 1)
+        sb_alln = sb_s2r.load(sb_base0, K_ITERS - 1)
+
+        b0_frag = b_s2r.load(b_cur0, preshuffled=b_preshuffled)
+        a0_frag = a_s2r.load(a_cur0)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b1_frag = b_s2r.load(b_cur1, preshuffled=b_preshuffled)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a1_frag = a_s2r.load(a_cur1)
+        a_g2s.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b0_frag = b_s2r.load(b_next0, preshuffled=b_preshuffled)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a_cur0, a_next0 = a_next0, a_cur0
+        a_cur1, a_next1 = a_next1, a_cur1
+        b_cur0, b_next0 = b_next0, b_cur0
+        b_cur1, b_next1 = b_next1, b_cur1
+        sa0, sa1 = sa0n, sa1n
+        sb_all = sb_alln
+        sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+        # Step k = K_ITERS - 1 (sa*/sb* already hold scales[K_ITERS-1])
+        k = K_ITERS - 1
+        a0_frag = a_s2r.load(a_cur0)
+        wait_barrier(0)
+
+        rocdl.s_setprio(1)
+        c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b1_frag = b_s2r.load(b_cur1, preshuffled=b_preshuffled)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a1_frag = a_s2r.load(a_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+        c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        # Store back to gmem (no scaling)
+        base_row = block_m * BLOCK_M + wave_m_offset
+        base_col = block_n * BLOCK_N + wave_n_offset
+
+        store_c.store(c00_frag, base_row + 0, base_col + 0)
+        store_c.store(c01_frag, base_row + 0, base_col + LDS_BLOCK_N)
+        store_c.store(c10_frag, base_row + LDS_BLOCK_M, base_col + 0)
+        store_c.store(c11_frag, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
+
+    @flyc.jit
+    def launch_gemm(
+        A: fx.Tensor,
+        B_T: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        kernel_gemm(
+            A,
+            B_T,
+            C,
+            A_scale,
+            B_scale,
+            c_m,
+            c_n,
+            value_attrs={"rocdl.waves_per_eu": waves_per_eu, "rocdl.flat_work_group_size": "512,512"},
+        ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return launch_gemm
+
+
+def compile_mxfp8_gemm_nn_8w(
+    *,
+    K: int,
+    BLOCK_M: int = 256,
+    BLOCK_N: int = 256,
+    GROUP_M: int = 4,
+    num_xcd: int = 8,
+    waves_per_eu: int = 2,
+    b_inline_asm: bool = False,
+    agpr_alloc: int = 0,
+    vmcnt_hint: int = 2,
+    scale_pack: int = 1,
+):
+    """MXFP8 NN-layout dense GEMM: A [M, K] (K-contig), B [K, N] (N-contig),
+    C = A @ B with per-1x32-K-block E8M0 scaling folded into the MFMA.
+
+    Structural identity vs the NT kernel ``compile_mxfp8_gemm_8w``:
+      * A path (G2S / S2R / ScaleS2R / A-scale prefetch) is IDENTICAL — A is
+        [M, K] in both NT and NN.
+      * B path takes the tensorwise NT->NN delta: B is [K, N] row-major, so the
+        global offset drops the ``* K`` row stride, the K-iter step advances
+        K-rows by ``BLOCK_K * c_n`` elements, the load uses ``compute_global_
+        swizzle_nn`` + the ``ds_read_b64_tr_b8`` transpose loader S2RLoaderTr.
+      * Scale operands are UNCHANGED: the MFMA distributes the B-scale operand by
+        lane independent of how B was loaded into registers (S2RLoaderTr yields
+        the same mfma B-operand byte layout as the plain NT S2RLoader), so the
+        B-scale is still logically [N, K//32] consumed by ScaleBComb.
+
+    S2RLoaderTr is used with ``inline_asm=False`` (rocdl ds_read_tr8_b64 intrinsic
+    + compiler-auto vmcnt drains): the inline-asm path needs nonzero AGPR, and an
+    AGPR-resident scaled MMA is a known dead end for mxfp8 (acc-clobber). The
+    accumulator therefore stays in VGPR, exactly as in the NT kernel.
+    """
+    BLOCK_K = 128
+    assert GROUP_M >= 1
+    assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    assert K % BLOCK_K == 0
+
+    K_ITERS = K // BLOCK_K
+
+    N_TILES_A = BLOCK_M // 64
+    N_TILES_B = BLOCK_N // 128
+    N_ACCUMS = N_TILES_A * N_TILES_B
+    assert N_ACCUMS > 0
+
+    LDS_BLOCK_M = BLOCK_M // 2
+    LDS_BLOCK_N = BLOCK_N // 2
+
+    N_LDS_STEPS_A = LDS_BLOCK_M // 64
+    N_LDS_STEPS_B = LDS_BLOCK_N // 64
+    N_LDS_ROUNDS = max(N_LDS_STEPS_A, N_LDS_STEPS_B)
+
+    a_lds_size = LDS_BLOCK_M * BLOCK_K
+    b_lds_size = LDS_BLOCK_N * BLOCK_K
+
+    SA_TILES = N_TILES_A
+
+    @fx.struct
+    class SharedStorage:
+        A_lds_cur_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_cur_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_next_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_next_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        B_lds_cur_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_cur_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_next_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_next_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_gemm_nn(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+    ):
+        # Force thread_idx.x materialization before S2RLoaderTr lazy-evaluates it
+        # inside range_constexpr loops (else flydsl emits an out-of-order
+        # ds_read_tr8_b64 schedule -> garbage). Same workaround as tensorwise NN.
+        _ = str(fx.thread_idx.x)
+        F8_IR_t = fx.Float8E4M3FN.ir_type
+
+        n_blocks = ceildiv(c_n, BLOCK_N)
+
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        a_cur0 = lds.A_lds_cur_0
+        a_cur1 = lds.A_lds_cur_1
+        a_next0 = lds.A_lds_next_0
+        a_next1 = lds.A_lds_next_1
+        b_cur0 = lds.B_lds_cur_0
+        b_cur1 = lds.B_lds_cur_1
+        b_next0 = lds.B_lds_next_0
+        b_next1 = lds.B_lds_next_1
+
+        lane_id = fx.thread_idx.x % 64
+        wave_id = fx.thread_idx.x // 64
+        wave_m = wave_id // 4
+        wave_n = wave_id % 4
+        num_pid_m = ceildiv(c_m, BLOCK_M)
+        pid = _xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
+        num_pid_in_group = GROUP_M * n_blocks
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        remaining_m = num_pid_m - first_pid_m
+        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
+        block_m = first_pid_m + (pid_in_group % group_size_m)
+        block_n = pid_in_group // group_size_m
+
+        # A: same as NT ([M, K] K-contig).
+        A0_gl_offset = (block_m * BLOCK_M) * K
+        A1_gl_offset = (block_m * BLOCK_M + LDS_BLOCK_M) * K
+        # B: NN-specific. B is [K, N] row-major; offset is the N-col base (no
+        # * K row stride). The K-iter advances K-rows by BLOCK_K, = BLOCK_K * c_n
+        # elements (applied at each load below).
+        B0_gl_offset = block_n * BLOCK_N + 0
+        B1_gl_offset = block_n * BLOCK_N + LDS_BLOCK_N
+
+        gA = make_fp8_buffer_tensor(A, F8_IR_t)
+        gB = make_fp8_buffer_tensor(B, F8_IR_t)
+        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
+        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+
+        gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+        gl_off_b = compute_global_swizzle_nn(lane_id, wave_id, c_n, N_LDS_ROUNDS)
+
+        mfma = MfmaScale16x16x128(N_TILES_A, N_TILES_B)
+
+        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
+        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
+        a_s2r = S2RLoader(wave_m, N_TILES_A)
+        b_s2r = S2RLoaderTr(wave_n, N_TILES_B, 32, inline_asm=b_inline_asm, vmcnt_hint=vmcnt_hint)
+
+        sa_s2r = ScaleS2R(A_scale, c_m, K, SA_TILES, pack=scale_pack)
+        sb_s2r = ScaleBComb(B_scale, c_n, K, pack=scale_pack)
+        store_c = StoreCPlain(C, c_m, c_n, mfma.idx, N_TILES_A, N_TILES_B)
+
+        wave_m_offset = wave_m * (N_TILES_A * 16)
+        wave_n_offset = wave_n * (N_TILES_B * 16)
+        sa_base0 = fx.Int32(block_m * BLOCK_M + wave_m_offset)
+        sa_base1 = sa_base0 + fx.Int32(LDS_BLOCK_M)
+        sb_base0 = fx.Int32(block_n * BLOCK_N + wave_n_offset)
+
+        c00_frag = [mfma.zero_value] * N_ACCUMS
+        c01_frag = [mfma.zero_value] * N_ACCUMS
+        c10_frag = [mfma.zero_value] * N_ACCUMS
+        c11_frag = [mfma.zero_value] * N_ACCUMS
+
+        b_g2s.load(b_cur0, B0_gl_offset + 0 * BLOCK_K * c_n)
+        a_g2s.load(a_cur0, A0_gl_offset + 0 * BLOCK_K)
+        b_g2s.load(b_cur1, B1_gl_offset + 0 * BLOCK_K * c_n)
+        a_g2s.load(a_cur1, A1_gl_offset + 0 * BLOCK_K)
+
+        if wave_m == 1:
+            rocdl.s_barrier()
+
+        wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+        b_g2s.load(b_next0, B0_gl_offset + 1 * BLOCK_K * c_n)
+        a_g2s.load(a_next0, A0_gl_offset + 1 * BLOCK_K)
+        b_g2s.load(b_next1, B1_gl_offset + 1 * BLOCK_K * c_n)
+
+        wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+
+        # 0-deep scale: opsel byte-pack loads one i32 per `scale_pack` K-iters (held
+        # across them); for scale_pack==1, load this iter's scale at the top. No k+1
+        # prefetch -> one scale set live, so the tr8-tight BLOCK_M=256 fits (a 2nd
+        # live set spills to scratch); load latency hides under the per-MFMA barriers.
+        for k in range_constexpr(K_ITERS - 2):
+            if const_expr(scale_pack > 1):
+                # byte-packed scale: load one i32 per `scale_pack` K-iters (held
+                # across them), pick the byte for this iter via the MMA opsel.
+                mfma.opsel = k % scale_pack
+                if const_expr(k % scale_pack == 0):
+                    sa0 = sa_s2r.load(sa_base0, k // scale_pack)
+                    sa1 = sa_s2r.load(sa_base1, k // scale_pack)
+                    sb_all = sb_s2r.load(sb_base0, k // scale_pack)
+                    sb0, sb1 = sb_all[0:2], sb_all[2:4]
+            else:
+                sa0 = sa_s2r.load(sa_base0, k)
+                sa1 = sa_s2r.load(sa_base1, k)
+                sb_all = sb_s2r.load(sb_base0, k)
+                sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+            b0_frag = b_s2r.load(b_cur0)
+            a0_frag = a_s2r.load(a_cur0)
+            a_g2s.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            b1_frag = b_s2r.load(b_cur1)
+            b_g2s.load(b_cur0, B0_gl_offset + (k + 2) * BLOCK_K * c_n)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            a1_frag = a_s2r.load(a_cur1)
+            a_g2s.load(a_cur0, A0_gl_offset + (k + 2) * BLOCK_K)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            b_g2s.load(b_cur1, B1_gl_offset + (k + 2) * BLOCK_K * c_n)
+            wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+            rocdl.s_setprio(1)
+            c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            a_cur0, a_next0 = a_next0, a_cur0
+            a_cur1, a_next1 = a_next1, a_cur1
+            b_cur0, b_next0 = b_next0, b_cur0
+            b_cur1, b_next1 = b_next1, b_cur1
+
+        # Step k = K_ITERS - 2
+        k = K_ITERS - 2
+        if const_expr(scale_pack > 1):
+            mfma.opsel = (K_ITERS - 2) % scale_pack
+            if const_expr((K_ITERS - 2) % scale_pack == 0):
+                sa0 = sa_s2r.load(sa_base0, (K_ITERS - 2) // scale_pack)
+                sa1 = sa_s2r.load(sa_base1, (K_ITERS - 2) // scale_pack)
+                sb_all = sb_s2r.load(sb_base0, (K_ITERS - 2) // scale_pack)
+                sb0, sb1 = sb_all[0:2], sb_all[2:4]
+        else:
+            sa0 = sa_s2r.load(sa_base0, K_ITERS - 2)
+            sa1 = sa_s2r.load(sa_base1, K_ITERS - 2)
+            sb_all = sb_s2r.load(sb_base0, K_ITERS - 2)
+            sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+        b0_frag = b_s2r.load(b_cur0)
+        a0_frag = a_s2r.load(a_cur0)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b1_frag = b_s2r.load(b_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a1_frag = a_s2r.load(a_cur1)
+        a_g2s.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b0_frag = b_s2r.load(b_next0)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a_cur0, a_next0 = a_next0, a_cur0
+        a_cur1, a_next1 = a_next1, a_cur1
+        b_cur0, b_next0 = b_next0, b_cur0
+        b_cur1, b_next1 = b_next1, b_cur1
+
+        # Step k = K_ITERS - 1
+        k = K_ITERS - 1
+        if const_expr(scale_pack > 1):
+            mfma.opsel = (K_ITERS - 1) % scale_pack
+            if const_expr((K_ITERS - 1) % scale_pack == 0):
+                sa0 = sa_s2r.load(sa_base0, (K_ITERS - 1) // scale_pack)
+                sa1 = sa_s2r.load(sa_base1, (K_ITERS - 1) // scale_pack)
+                sb_all = sb_s2r.load(sb_base0, (K_ITERS - 1) // scale_pack)
+                sb0, sb1 = sb_all[0:2], sb_all[2:4]
+        else:
+            sa0 = sa_s2r.load(sa_base0, K_ITERS - 1)
+            sa1 = sa_s2r.load(sa_base1, K_ITERS - 1)
+            sb_all = sb_s2r.load(sb_base0, K_ITERS - 1)
+            sb0, sb1 = sb_all[0:2], sb_all[2:4]
+        a0_frag = a_s2r.load(a_cur0)
+        wait_barrier(0)
+
+        rocdl.s_setprio(1)
+        c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b1_frag = b_s2r.load(b_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a1_frag = a_s2r.load(a_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+        c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        base_row = block_m * BLOCK_M + wave_m_offset
+        base_col = block_n * BLOCK_N + wave_n_offset
+
+        store_c.store(c00_frag, base_row + 0, base_col + 0)
+        store_c.store(c01_frag, base_row + 0, base_col + LDS_BLOCK_N)
+        store_c.store(c10_frag, base_row + LDS_BLOCK_M, base_col + 0)
+        store_c.store(c11_frag, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
+
+    @flyc.jit
+    def launch_gemm_nn(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        kernel_gemm_nn(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            c_m,
+            c_n,
+            value_attrs=_mx_value_attrs(waves_per_eu, agpr_alloc),
+        ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return launch_gemm_nn
+
+
+def compile_mxfp8_gemm_tn_8w(
+    *,
+    K: int,
+    BLOCK_M: int = 256,
+    BLOCK_N: int = 256,
+    GROUP_M: int = 4,
+    group_n: int = 0,  # 0 = 1D GROUP_M swizzle; >0 = 2D N-band (big-N L2 reuse)
+    num_xcd: int = 8,
+    waves_per_eu: int = 2,
+    b_inline_asm: bool = False,
+    a_inline_asm: bool = False,
+    agpr_alloc: int = 0,
+    vmcnt_hint: int = 2,
+    scale_pack: int = 1,
+    asm_mma: bool = False,
+):
+    """MXFP8 TN-layout dense GEMM: A [K, M] (M-contig), B [K, N] (N-contig),
+    C = A^T @ B with per-1x32-K-block E8M0 scaling folded into the MFMA.
+
+    Both operands are K-row-strided, so BOTH use the unified wave-coop
+    ds_read_b64_tr_b8 transpose loader S2RLoaderTr (A with tile_stride=LDS_BLOCK_M//2,
+    B with tile_stride=32) over a bank-spread (_LDS_CS=1056) LDS, mirroring the
+    tensorwise TN kernel's data path.
+
+    CRITICAL mxfp8 deviation from tensorwise TN: tensorwise TN routes the MFMA
+    through inline-asm with an AGPR-resident accumulator (``=a,v,v,0``) for
+    spill-free occupancy. For mxfp8 the scaled MFMA in AGPR is a proven dead end
+    (acc-clobber garbage / INVALID_ISA), so this kernel keeps the rocdl
+    *intrinsic* scaled MFMA (MfmaScale16x16x128, VGPR accumulator) — identical to
+    the NT/NN kernels — and keeps the full 7-barrier schedule for determinism.
+    Consequently the transpose loaders run inline_asm=False (intrinsic
+    ds_read_tr8_b64 + compiler-auto vmcnt drains), so no AGPR is required.
+
+    Scale operands are UNCHANGED from NT/NN: the MFMA distributes each operand's
+    scale by lane independent of how the operand was loaded (tr8 yields the same
+    mfma A/B operand byte layout as a plain load), so A-scale stays logically
+    [M, K//32] (ScaleS2R, free=M) and B-scale [N, K//32] (ScaleBComb, free=N).
+    """
+    BLOCK_K = 128
+    assert GROUP_M >= 1
+    assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    assert K % BLOCK_K == 0
+
+    K_ITERS = K // BLOCK_K
+
+    N_TILES_A = BLOCK_M // 64
+    N_TILES_B = BLOCK_N // 128
+    N_ACCUMS = N_TILES_A * N_TILES_B
+    assert N_ACCUMS > 0
+
+    LDS_BLOCK_M = BLOCK_M // 2
+    LDS_BLOCK_N = BLOCK_N // 2
+
+    # TN A path uses tr8 (S2RLoaderTr K_log in [0,128)) => force >=2 G2S rounds
+    # (16K LDS slot) even when BM=128 would naturally give 1.
+    N_LDS_STEPS_A = max(LDS_BLOCK_M // 64, 2)
+    N_LDS_STEPS_B = LDS_BLOCK_N // 64
+    N_LDS_ROUNDS = max(N_LDS_STEPS_A, N_LDS_STEPS_B)
+
+    # Bank-spread LDS chunk stride (gfx950 transpose-read bank-conflict fix).
+    # Load-bearing constant shared by the G2S writer (G2SLoader chunk_stride) and
+    # the tr8 reader (S2RLoaderTr). See tensorwise TN.
+    _LDS_CS = 1056
+    a_lds_size = max(LDS_BLOCK_M * BLOCK_K, 2 * 8 * 1024) // 1024 * _LDS_CS
+    b_lds_size = (LDS_BLOCK_N * BLOCK_K) // 1024 * _LDS_CS
+
+    SA_TILES = N_TILES_A
+
+    @fx.struct
+    class SharedStorage:
+        A_lds_cur_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_cur_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_next_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_next_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        B_lds_cur_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_cur_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_next_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_next_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_gemm_tn(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+    ):
+        _ = str(fx.thread_idx.x)
+        F8_IR_t = fx.Float8E4M3FN.ir_type
+
+        n_blocks = ceildiv(c_n, BLOCK_N)
+
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        a_cur0 = lds.A_lds_cur_0
+        a_cur1 = lds.A_lds_cur_1
+        a_next0 = lds.A_lds_next_0
+        a_next1 = lds.A_lds_next_1
+        b_cur0 = lds.B_lds_cur_0
+        b_cur1 = lds.B_lds_cur_1
+        b_next0 = lds.B_lds_next_0
+        b_next1 = lds.B_lds_next_1
+
+        lane_id = fx.thread_idx.x % 64
+        wave_id = fx.thread_idx.x // 64
+        wave_m = wave_id // 4
+        wave_n = wave_id % 4
+        num_pid_m = ceildiv(c_m, BLOCK_M)
+        pid = _xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
+        # 1D GROUP_M super-row swizzle (group_n=0) or 2D N-band (group_n>0, big-N
+        # L2 reuse: cuts the B re-stream). See _mx_tn_block_mn.
+        block_m, block_n = _mx_tn_block_mn(pid, num_pid_m, n_blocks, GROUP_M, group_n)
+
+        # A: TN [K, M] M-contig -> offset is the M-col base (no * K row stride);
+        # K-iter advances K-rows by BLOCK_K * c_m elements.
+        A0_gl_offset = block_m * BLOCK_M + 0
+        A1_gl_offset = block_m * BLOCK_M + LDS_BLOCK_M
+        # B: [K, N] N-contig (same as NN); K-iter advances by BLOCK_K * c_n.
+        B0_gl_offset = block_n * BLOCK_N + 0
+        B1_gl_offset = block_n * BLOCK_N + LDS_BLOCK_N
+
+        gA = make_fp8_buffer_tensor(A, F8_IR_t)
+        gB = make_fp8_buffer_tensor(B, F8_IR_t)
+        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
+        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+
+        # Both A and B use the NN-style K-strided global swizzle.
+        gl_off_a = compute_global_swizzle_nn(lane_id, wave_id, c_m, N_LDS_ROUNDS)
+        gl_off_b = compute_global_swizzle_nn(lane_id, wave_id, c_n, N_LDS_ROUNDS)
+
+        mfma = MfmaScale16x16x128(N_TILES_A, N_TILES_B, asm_mma=asm_mma)
+
+        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id, chunk_stride=_LDS_CS)
+        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id, chunk_stride=_LDS_CS)
+        # Unified S2RLoaderTr: A operand tile_stride = LDS_BLOCK_M // 2, B = 32
+        # (same values main's tensorwise TN uses for the identical data path).
+        a_s2r = S2RLoaderTr(
+            wave_m,
+            N_TILES_A,
+            LDS_BLOCK_M // 2,
+            inline_asm=a_inline_asm,
+            vmcnt_hint=vmcnt_hint,
+            chunk_stride=_LDS_CS,
+        )
+        b_s2r = S2RLoaderTr(
+            wave_n, N_TILES_B, 32, inline_asm=b_inline_asm, vmcnt_hint=vmcnt_hint, chunk_stride=_LDS_CS
+        )
+
+        sa_s2r = ScaleS2R(A_scale, c_m, K, SA_TILES, pack=scale_pack)
+        sb_s2r = ScaleBComb(B_scale, c_n, K, pack=scale_pack)
+        store_c = StoreCPlain(C, c_m, c_n, mfma.idx, N_TILES_A, N_TILES_B)
+
+        wave_m_offset = wave_m * (N_TILES_A * 16)
+        wave_n_offset = wave_n * (N_TILES_B * 16)
+        sa_base0 = fx.Int32(block_m * BLOCK_M + wave_m_offset)
+        sa_base1 = sa_base0 + fx.Int32(LDS_BLOCK_M)
+        sb_base0 = fx.Int32(block_n * BLOCK_N + wave_n_offset)
+
+        c00_frag = [mfma.zero_value] * N_ACCUMS
+        c01_frag = [mfma.zero_value] * N_ACCUMS
+        c10_frag = [mfma.zero_value] * N_ACCUMS
+        c11_frag = [mfma.zero_value] * N_ACCUMS
+
+        b_g2s.load(b_cur0, B0_gl_offset + 0 * BLOCK_K * c_n)
+        a_g2s.load(a_cur0, A0_gl_offset + 0 * BLOCK_K * c_m)
+        b_g2s.load(b_cur1, B1_gl_offset + 0 * BLOCK_K * c_n)
+        a_g2s.load(a_cur1, A1_gl_offset + 0 * BLOCK_K * c_m)
+
+        if wave_m == 1:
+            rocdl.s_barrier()
+
+        wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+        b_g2s.load(b_next0, B0_gl_offset + 1 * BLOCK_K * c_n)
+        a_g2s.load(a_next0, A0_gl_offset + 1 * BLOCK_K * c_m)
+        b_g2s.load(b_next1, B1_gl_offset + 1 * BLOCK_K * c_n)
+
+        wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+
+        # 0-deep scale — see NN kernel. TN is the most VGPR-tight layout (tr8 on
+        # BOTH operands), so one live scale set is what lets BLOCK_M=256 fit.
+        for k in range_constexpr(K_ITERS - 2):
+            if const_expr(scale_pack > 1):
+                mfma.opsel = k % scale_pack
+                if const_expr(k % scale_pack == 0):
+                    sa0 = sa_s2r.load(sa_base0, k // scale_pack)
+                    sa1 = sa_s2r.load(sa_base1, k // scale_pack)
+                    sb_all = sb_s2r.load(sb_base0, k // scale_pack)
+                    sb0, sb1 = sb_all[0:2], sb_all[2:4]
+            else:
+                sa0 = sa_s2r.load(sa_base0, k)
+                sa1 = sa_s2r.load(sa_base1, k)
+                sb_all = sb_s2r.load(sb_base0, k)
+                sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+            b0_frag = b_s2r.load(b_cur0)
+            a0_frag = a_s2r.load(a_cur0)
+            a_g2s.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K * c_m)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            b1_frag = b_s2r.load(b_cur1)
+            b_g2s.load(b_cur0, B0_gl_offset + (k + 2) * BLOCK_K * c_n)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            a1_frag = a_s2r.load(a_cur1)
+            a_g2s.load(a_cur0, A0_gl_offset + (k + 2) * BLOCK_K * c_m)
+            rocdl.s_barrier()
+
+            rocdl.s_setprio(1)
+            c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            b_g2s.load(b_cur1, B1_gl_offset + (k + 2) * BLOCK_K * c_n)
+            wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+            rocdl.s_setprio(1)
+            c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+
+            a_cur0, a_next0 = a_next0, a_cur0
+            a_cur1, a_next1 = a_next1, a_cur1
+            b_cur0, b_next0 = b_next0, b_cur0
+            b_cur1, b_next1 = b_next1, b_cur1
+
+        # Step k = K_ITERS - 2
+        k = K_ITERS - 2
+        if const_expr(scale_pack > 1):
+            mfma.opsel = (K_ITERS - 2) % scale_pack
+            if const_expr((K_ITERS - 2) % scale_pack == 0):
+                sa0 = sa_s2r.load(sa_base0, (K_ITERS - 2) // scale_pack)
+                sa1 = sa_s2r.load(sa_base1, (K_ITERS - 2) // scale_pack)
+                sb_all = sb_s2r.load(sb_base0, (K_ITERS - 2) // scale_pack)
+                sb0, sb1 = sb_all[0:2], sb_all[2:4]
+        else:
+            sa0 = sa_s2r.load(sa_base0, K_ITERS - 2)
+            sa1 = sa_s2r.load(sa_base1, K_ITERS - 2)
+            sb_all = sb_s2r.load(sb_base0, K_ITERS - 2)
+            sb0, sb1 = sb_all[0:2], sb_all[2:4]
+
+        b0_frag = b_s2r.load(b_cur0)
+        a0_frag = a_s2r.load(a_cur0)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b1_frag = b_s2r.load(b_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a1_frag = a_s2r.load(a_cur1)
+        a_g2s.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K * c_m)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b0_frag = b_s2r.load(b_next0)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a_cur0, a_next0 = a_next0, a_cur0
+        a_cur1, a_next1 = a_next1, a_cur1
+        b_cur0, b_next0 = b_next0, b_cur0
+        b_cur1, b_next1 = b_next1, b_cur1
+
+        # Step k = K_ITERS - 1
+        k = K_ITERS - 1
+        if const_expr(scale_pack > 1):
+            mfma.opsel = (K_ITERS - 1) % scale_pack
+            if const_expr((K_ITERS - 1) % scale_pack == 0):
+                sa0 = sa_s2r.load(sa_base0, (K_ITERS - 1) // scale_pack)
+                sa1 = sa_s2r.load(sa_base1, (K_ITERS - 1) // scale_pack)
+                sb_all = sb_s2r.load(sb_base0, (K_ITERS - 1) // scale_pack)
+                sb0, sb1 = sb_all[0:2], sb_all[2:4]
+        else:
+            sa0 = sa_s2r.load(sa_base0, K_ITERS - 1)
+            sa1 = sa_s2r.load(sa_base1, K_ITERS - 1)
+            sb_all = sb_s2r.load(sb_base0, K_ITERS - 1)
+            sb0, sb1 = sb_all[0:2], sb_all[2:4]
+        a0_frag = a_s2r.load(a_cur0)
+        wait_barrier(0)
+
+        rocdl.s_setprio(1)
+        c00_frag = mfma.call(a0_frag, b0_frag, c00_frag, sa0, sb0)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        b1_frag = b_s2r.load(b_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c01_frag = mfma.call(a0_frag, b1_frag, c01_frag, sa0, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        a1_frag = a_s2r.load(a_cur1)
+        rocdl.s_barrier()
+
+        rocdl.s_setprio(1)
+        c10_frag = mfma.call(a1_frag, b0_frag, c10_frag, sa1, sb0)
+        c11_frag = mfma.call(a1_frag, b1_frag, c11_frag, sa1, sb1)
+        rocdl.s_setprio(0)
+        rocdl.s_barrier()
+
+        base_row = block_m * BLOCK_M + wave_m_offset
+        base_col = block_n * BLOCK_N + wave_n_offset
+
+        store_c.store(c00_frag, base_row + 0, base_col + 0)
+        store_c.store(c01_frag, base_row + 0, base_col + LDS_BLOCK_N)
+        store_c.store(c10_frag, base_row + LDS_BLOCK_M, base_col + 0)
+        store_c.store(c11_frag, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
+
+    @flyc.jit
+    def launch_gemm_tn(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        kernel_gemm_tn(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            c_m,
+            c_n,
+            value_attrs=_mx_value_attrs(waves_per_eu, agpr_alloc),
+        ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return launch_gemm_tn
+
+
+# ── Primus-Turbo host wrapper ────────────────────────────────────────────────
+
+_BLOCK_M = 256
+_BLOCK_N = 256
+_N_TILES_A = _BLOCK_M // 64  # A-scale preshuffle fanout (per-wave sub-tiles)
+
+_MXFP8_LAUNCH_CACHE: dict = {}  # (K, BLOCK_M, GROUP_M, num_xcd) -> launch_gemm
+_COMPILED_MXFP8_CACHE: dict = {}  # (id(launch), shapes/dtypes/ints) -> compiled
+
+# Per-shape NT autotune candidates: (BLOCK_M, GROUP_M, num_xcd). BLOCK_N fixed 256.
+# A single fixed cfg leaves large headroom on skinny-N / small shapes (BLOCK_M=128
+# gives 2x the tiles -> fills the 304 CUs, wastes less on partial work), while
+# BLOCK_M=256 wins the big square / B-streaming shapes. GROUP_M 4 vs 8 is the
+# per-XCD L2-reuse super-block depth; 128/g16 wins skinny-N tiles. These 4 cover
+# every measured winner across Llama 7B/70B shapes (M 2048..8192).
+_MXFP8_NT_CANDIDATES = [
+    (256, 4, 8),
+    (256, 8, 8),
+    (128, 4, 8),
+    (128, 16, 8),
+]
+# NN/TN run the winning scale-delivery combo unconditionally (see _get_mxfp8_launch
+# / the compile fns): 1-deep scale prefetch + inline-asm ds_read_b64_tr_b8 +
+# agpr_alloc. The asm tr8 reshapes register allocation so the prefetch's 2nd live
+# scale set + the 256x256 accum spill to AGPR instead of scratch; this is what
+# lifts BLOCK_M=256 from the 0-deep ~0.79-0.88 up to ~0.86-0.95 of tensorwise.
+# (full prefetch WITHOUT the asm still scratch-spills -> ~0.57; the asm is the
+# load-bearing piece, not the agpr budget alone.) Candidates vary only the tile.
+_MXFP8_NN_TN_CANDIDATES = [
+    (256, 4, 8),
+    (256, 8, 8),
+    (128, 8, 8),
+    (128, 16, 8),
+]
+# agpr_alloc budget for the asm tr8 + scale-prefetch spill. 32/64/96/128 are all
+# within bench noise (~1-2%); 64 is the robust middle.
+_MX_NN_TN_AGPR = 64
+# asm-tr8 vmcnt_hint. 3 (vs the old 2) lets one more global->LDS load stay in
+# flight before the tr8 ds_read waits -- matches tensorwise's vmcnt(3) and hides
+# the load latency better. Bit-exact vs vmcnt=2 (same numerics, pure schedule) +
+# det-verified; NN big-N 0.911->0.939, TN big-N 0.778->0.801, TN big-K 0.774->0.784.
+_MX_VMCNT = 3
+_MXFP8_AUTOTUNE_CACHE: dict = {}  # (M,N,K,out_dtype,layout) -> (BLOCK_M, GROUP_M, num_xcd)
+
+
+def _as_i8_flat(t: torch.Tensor) -> torch.Tensor:
+    """Zero-copy flat byte view (fp8 -> int8)."""
+    if t.element_size() == 1 and t.dtype != torch.int8:
+        return t.contiguous().view(torch.int8).view(-1)
+    return t.contiguous().view(-1)
+
+
+def _get_compiled_mxfp8(launch, args):
+    key_parts = [id(launch)]
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            key_parts.append((tuple(a.shape), a.dtype))
+        elif isinstance(a, int):
+            key_parts.append(a)
+        else:
+            key_parts.append(type(a).__name__)
+    key = tuple(key_parts)
+    cached = _COMPILED_MXFP8_CACHE.get(key)
+    if cached is None:
+        cached = flyc.compile(launch, *args)
+        _COMPILED_MXFP8_CACHE[key] = cached
+    return cached
+
+
+# Layout -> compile factory. All three share the (BLOCK_M, GROUP_M, num_xcd)
+# candidate space and the same A-scale (ScaleS2R) / B-scale (ScaleBComb) loaders;
+# only the data path (G2S offsets / swizzle / transpose loaders / MMA form)
+# differs inside the compile fn. See module docstring / the compile fns.
+_LAYOUT_COMPILE = {
+    "nt": compile_mxfp8_gemm_8w,
+    "nn": compile_mxfp8_gemm_nn_8w,
+    "tn": compile_mxfp8_gemm_tn_8w,
+}
+
+
+def _mx_pack(K):
+    """opsel scale byte-pack factor: pack consecutive K-iters' E8M0 into one i32
+    (read via opsel) -> pack-fold fewer scale VMEM loads. 4 if K_ITERS % 4 == 0,
+    else 2 if even, else 1 (off). Requires the matching packed host preshuffle."""
+    ki = K // 128
+    return 4 if ki % 4 == 0 else (2 if ki % 2 == 0 else 1)
+
+
+def _mx_tn_gn(N):
+    """TN 2D N-band width: only very-large N (>=16384) benefits from band blocking
+    (cuts the B re-stream); moderate N is neutral/slightly worse, so 0 there.
+    Measured: 70B_GateUp N=28672 0.77->0.81; N<=11008 neutral."""
+    return 8 if N >= 16384 else 0
+
+
+def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0):
+    lk = (K, bm, gm, xcd, layout, _mx_tn_gn(N) if layout == "tn" else 0)
+    launch = _MXFP8_LAUNCH_CACHE.get(lk)
+    if launch is None:
+        if layout == "nt":  # NT kernel: plain-load path, no scale-prefetch / asm knobs
+            launch = _LAYOUT_COMPILE[layout](K=K, BLOCK_M=bm, BLOCK_N=_BLOCK_N, GROUP_M=gm, num_xcd=xcd)
+        elif layout == "nn":
+            # NN winner: opsel scale byte-pack (fewer scale VMEM loads) + asm B tr8
+            # + agpr. pack supersedes the 1-deep prefetch (it already cuts the scale
+            # loads pack-fold and holds one i32 across `pack` K-iters).
+            launch = _LAYOUT_COMPILE[layout](
+                K=K,
+                BLOCK_M=bm,
+                BLOCK_N=_BLOCK_N,
+                GROUP_M=gm,
+                num_xcd=xcd,
+                scale_pack=_mx_pack(K),
+                b_inline_asm=True,
+                agpr_alloc=_MX_NN_TN_AGPR,
+                vmcnt_hint=_MX_VMCNT,
+            )
+        else:  # tn: opsel scale byte-pack + asm B tr8 + agpr. 2D N-band for big-N.
+            # BLOCK_M=128 (skinny-N / small grids): the 64-VGPR accum leaves room for
+            # the FULL asm pipeline (asm A tr8 + asm scaled MFMA, =&v early-clobber)
+            # co-scheduled -> removes the A intrinsic-tr8 drains (70B_KV 0.76->0.86).
+            # BLOCK_M=256: the 128-VGPR accum + double-asm-tr8 spills, so A stays the
+            # intrinsic tr8 (B asm only) -- B-asm + intrinsic MFMA wins there.
+            full_asm = bm == 128
+            launch = _LAYOUT_COMPILE[layout](
+                K=K,
+                BLOCK_M=bm,
+                BLOCK_N=_BLOCK_N,
+                GROUP_M=gm,
+                group_n=_mx_tn_gn(N),
+                num_xcd=xcd,
+                scale_pack=_mx_pack(K),
+                b_inline_asm=True,
+                a_inline_asm=full_asm,
+                asm_mma=full_asm,
+                agpr_alloc=_MX_NN_TN_AGPR,
+                vmcnt_hint=_MX_VMCNT,
+            )
+        _MXFP8_LAUNCH_CACHE[lk] = launch
+    return launch
+
+
+def _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout="nt"):
+    """First-call micro-bench of the candidates for (M,N,K,layout); cache the
+    fastest cfg by shape. Returns (BLOCK_M, GROUP_M, num_xcd). Each candidate is
+    compiled, finite-checked, then timed (2 warmup + 20 iter); the A-scale
+    preshuffle fanout (n_tiles_a = BLOCK_M//64) differs per candidate so a_sp is
+    rebuilt for each. NN/TN candidates fold the fixed scale-delivery combo into
+    _get_mxfp8_launch, so only the tile (BM/GM/XCD) is swept."""
+    key = (M, N, K, out_dtype, layout)
+    cached = _MXFP8_AUTOTUNE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cands = _MXFP8_NT_CANDIDATES if layout == "nt" else _MXFP8_NN_TN_CANDIDATES
+    stream = torch.cuda.current_stream()
+    best_us = float("inf")
+    best = None
+    pack = _mx_pack(K) if layout in ("nn", "tn") else 1  # NN/TN use opsel scale byte-pack
+    for bm, gm, xcd in cands:
+        try:
+            if pack > 1:
+                a_sp = preshuffle_scale_pack(a_sc_u8, K, bm // 64, pack).reshape(-1)
+            else:
+                a_sp = preshuffle_scale(a_sc_u8, K, bm // 64).reshape(-1)
+            launch = _get_mxfp8_launch(K, bm, gm, xcd, layout, N)
+            args = (a8, b8, out_view, a_sp, b_sp, M, N, stream)
+            c = _get_compiled_mxfp8(launch, args)
+            c(*args)
+            torch.cuda.synchronize()
+            if not torch.isfinite(out_view[:1024].float()).all().item():
+                continue
+            for _ in range(2):
+                c(*args)
+            torch.cuda.synchronize()
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            for _ in range(20):
+                c(*args)
+            e1.record()
+            torch.cuda.synchronize()
+            us = e0.elapsed_time(e1) * 1000.0 / 20
+            if us < best_us:
+                best_us = us
+                best = (bm, gm, xcd)
+        except Exception:
+            continue
+    if best is None:
+        best = (_BLOCK_M, 4, 8)  # fall back to the always-valid 256/g4/x8
+    _MXFP8_AUTOTUNE_CACHE[key] = best
+    return best
+
+
+def gemm_mxfp8_flydsl_kernel(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    *,
+    trans_a: bool = False,
+    trans_b: bool = True,
+    out_dtype: torch.dtype = torch.bfloat16,
+    trans_c: bool = False,
+) -> torch.Tensor:
+    """MXFP8 (per-1x32 E8M0 block-scaled) dense GEMM, gfx950.
+
+    ``trans_c=True`` returns ``out.t().contiguous()`` (mirrors the tensorwise
+    FlyDSL wrapper).
+
+    Computes the per-32-K-block E8M0-scaled product with the scale folded into
+    the MFMA (``v_mfma_scale_f32_16x16x128_f8f6f4``). Layout dispatch by
+    ``(trans_a, trans_b)`` mirrors the tensorwise wrapper:
+      - NT (F, T): A [M,K], B [N,K] (B^T storage), C = a @ b^T.
+      - NN (F, F): A [M,K], B [K,N],                C = a @ b.
+      - TN (T, F): A [K,M], B [K,N],                C = a^T @ b.
+      - TT (T, T): unsupported (raises).
+
+    The E8M0 scales are ALWAYS passed in the operand's natural [free, K//32]
+    layout — ``a_scale`` is [M, K//32] (free = M) and ``b_scale`` is [N, K//32]
+    (free = N) for every layout, because the MFMA distributes each operand's
+    scale by lane independent of how the data tile was loaded (the transpose
+    loaders reproduce the plain-load mfma operand byte layout). So the A-scale
+    (ScaleS2R) and B-scale (ScaleBComb) loaders + preshuffles are layout-invariant.
+
+    Args:
+      a, b:     float8_e4m3fn, shapes per the layout above.
+      a_scale:  E8M0 [M, K // 32] (raw bytes, free = M).
+      b_scale:  E8M0 [N, K // 32] (raw bytes, free = N).
+      out_dtype: bf16 (the kernel epilogue stores bf16).
+
+    Constraints: K % 128 == 0 and K >= 256; M % 64 == 0; N % 256 == 0.
+    """
+    assert a.dim() == 2 and b.dim() == 2, "a, b must be 2D"
+    assert out_dtype == torch.bfloat16, "mxfp8 FlyDSL store emits bf16 only"
+
+    if (not trans_a) and trans_b:
+        layout = "nt"
+        M, K = a.shape
+        N, Kb = b.shape
+    elif (not trans_a) and (not trans_b):
+        layout = "nn"
+        M, K = a.shape
+        Kb, N = b.shape
+    elif trans_a and (not trans_b):
+        layout = "tn"
+        K, M = a.shape
+        Kb, N = b.shape
+    else:
+        raise NotImplementedError(
+            f"mxfp8 FlyDSL GEMM does not support the TT layout (trans_a={trans_a}, trans_b={trans_b})."
+        )
+    assert K == Kb, f"K mismatch: a {a.shape}, b {b.shape} (layout {layout})"
+    assert K % 128 == 0 and K >= 256, f"K must be a multiple of 128 and >= 256, got {K}"
+    assert M % 64 == 0, f"M must be a multiple of 64 (A-scale preshuffle), got {M}"
+    assert N % 256 == 0, f"N must be a multiple of 256 (combined-B scale preshuffle), got {N}"
+
+    # E8M0 raw bytes -> uint8 [free, K//32]; host pre-shuffle to packed int32.
+    # NN uses opsel scale byte-pack (_mx_pack); NT/TN use the broadcast preshuffle.
+    pack = _mx_pack(K) if layout in ("nn", "tn") else 1
+    a_sc_u8 = a_scale.contiguous().view(torch.uint8).reshape(M, K // 32)
+    b_sc_u8 = b_scale.contiguous().view(torch.uint8).reshape(N, K // 32)
+    if pack > 1:
+        b_sp = preshuffle_scale_b_comb_pack(b_sc_u8, K, pack).reshape(-1)  # BLOCK_M-independent
+    else:
+        b_sp = preshuffle_scale_b_comb(b_sc_u8, K).reshape(-1)
+
+    out = torch.empty((M, N), dtype=out_dtype, device=a.device)
+    a8 = _as_i8_flat(a)
+    b8 = _as_i8_flat(b)
+    out_view = out.contiguous().view(-1)
+
+    # Per-shape cfg: first call benches the candidates (rebuilding a_sp per
+    # BLOCK_M), caches the winner by (M,N,K,layout). The A-scale preshuffle fanout
+    # (n_tiles_a = BLOCK_M//64) depends on the chosen BLOCK_M, so a_sp is built
+    # AFTER the cfg is known.
+    bm, gm, xcd = _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout)
+    if pack > 1:
+        a_sp = preshuffle_scale_pack(a_sc_u8, K, bm // 64, pack).reshape(-1)
+    else:
+        a_sp = preshuffle_scale(a_sc_u8, K, bm // 64).reshape(-1)
+    launch = _get_mxfp8_launch(K, bm, gm, xcd, layout, N)
+    args = (a8, b8, out_view, a_sp, b_sp, M, N, torch.cuda.current_stream())
+    _get_compiled_mxfp8(launch, args)(*args)
+    return out.t().contiguous() if trans_c else out
