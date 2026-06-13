@@ -736,6 +736,7 @@ def compile_mxfp8_gemm_nn_8w(
     BLOCK_M: int = 256,
     BLOCK_N: int = 256,
     GROUP_M: int = 4,
+    group_n: int = 0,  # 0 = 1D GROUP_M swizzle; >0 = 2D N-band (big-N L2 reuse)
     num_xcd: int = 8,
     waves_per_eu: int = 2,
     b_inline_asm: bool = False,
@@ -830,16 +831,12 @@ def compile_mxfp8_gemm_nn_8w(
         wave_id = fx.thread_idx.x // 64
         wave_m = wave_id // 4
         wave_n = wave_id % 4
+        # group_n=0: 1D GROUP_M super-row swizzle (bit-identical to the prior inline
+        # divmod); group_n>0: 2D N-band (big-N L2 reuse, cuts the B re-stream). NN's
+        # B is [K,N] N-contig like TN, so the band reuse applies. See _mx_tn_block_mn.
         num_pid_m = ceildiv(c_m, BLOCK_M)
         pid = _xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
-        num_pid_in_group = GROUP_M * n_blocks
-        group_id = pid // num_pid_in_group
-        pid_in_group = pid % num_pid_in_group
-        first_pid_m = group_id * GROUP_M
-        remaining_m = num_pid_m - first_pid_m
-        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
-        block_m = first_pid_m + (pid_in_group % group_size_m)
-        block_n = pid_in_group // group_size_m
+        block_m, block_n = _mx_tn_block_mn(pid, num_pid_m, n_blocks, GROUP_M, group_n)
 
         # A: same as NT ([M, K] K-contig).
         A0_gl_offset = (block_m * BLOCK_M) * K
@@ -1561,11 +1558,11 @@ def _mx_nt_gn_cands(N):
 
 
 def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0, gn=0):
-    # NT/TN: gn is the autotuned 2D N-band width (0 = 1D swizzle). The autotune
-    # seeds TN's sweep with the _mx_tn_gn(N) heuristic so it never regresses. NN
-    # has no band. (Callers that pass gn=0 for TN — e.g. direct probes — get the
-    # 1D swizzle; the production wrapper passes the autotuned gn.)
-    eff_gn = gn if layout in ("nt", "tn") else 0
+    # gn is the autotuned 2D N-band width (0 = 1D swizzle) for all three layouts.
+    # The autotune seeds TN's sweep with the _mx_tn_gn(N) heuristic so TN never
+    # regresses; NT/NN seed 0. (Callers that pass gn=0 — e.g. direct probes — get
+    # the 1D swizzle; the production wrapper passes the autotuned gn.)
+    eff_gn = gn
     lk = (K, bm, gm, xcd, layout, eff_gn)
     launch = _MXFP8_LAUNCH_CACHE.get(lk)
     if launch is None:
@@ -1582,6 +1579,7 @@ def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0, gn=0):
                 BLOCK_M=bm,
                 BLOCK_N=_BLOCK_N,
                 GROUP_M=gm,
+                group_n=eff_gn,
                 num_xcd=xcd,
                 scale_pack=_mx_pack(K),
                 b_inline_asm=True,
@@ -1686,7 +1684,7 @@ def _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout=
     # below gn=0, TN never below the shipping heuristic), keeping only the genuine
     # L2-reuse wins and dropping noise ties. gn=0 is always a candidate so a band
     # the heuristic over-applied can be dropped too.
-    gn_cands = _mx_nt_gn_cands(N) if layout in ("nt", "tn") else []
+    gn_cands = _mx_nt_gn_cands(N) if layout in ("nt", "tn", "nn") else []
     if gn_cands:
         bm, gm, xcd, _ = best
 
