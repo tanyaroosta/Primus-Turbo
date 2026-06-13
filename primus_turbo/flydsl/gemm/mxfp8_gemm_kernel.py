@@ -1493,6 +1493,18 @@ _MX_NN_TN_AGPR = 64
 # the load latency better. Bit-exact vs vmcnt=2 (same numerics, pure schedule) +
 # det-verified; NN big-N 0.911->0.939, TN big-N 0.778->0.801, TN big-K 0.774->0.784.
 _MX_VMCNT = 3
+
+
+def _mx_tn_vmcnt(K):
+    """K-adaptive asm-tr8 vmcnt_hint for the TN kernel. Large-K shapes keep more
+    global->LDS loads in flight before the tr8 waits (the long K-loop hides the
+    extra latency): probed TN K>=8192 -> vmcnt 5 beats 3 (70B_QKV +1.2%, 70B_Down
+    +0.4%, 70B_GateUp flat) while K=4096 PEAKS at 3 (vmcnt 5 -1.8%). Bit-exact &
+    det-verified (50-run bitwise-identical, vmcnt 3/4/5 max|diff|=0 -> pure
+    schedule, no race). Small-K stays 3 to avoid its regression."""
+    return 5 if K >= 8192 else _MX_VMCNT
+
+
 _MXFP8_AUTOTUNE_CACHE: dict = {}  # (M,N,K,out_dtype,layout) -> (BLOCK_M, GROUP_M, num_xcd, group_n)
 
 
@@ -1616,7 +1628,7 @@ def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0, gn=0):
                 a_inline_asm=full_asm,
                 asm_mma=full_asm,
                 agpr_alloc=_MX_NN_TN_AGPR,
-                vmcnt_hint=_MX_VMCNT,
+                vmcnt_hint=_mx_tn_vmcnt(K),  # K>=8192 -> 5 (big-K hides the deeper drain); else 3
             )
         _MXFP8_LAUNCH_CACHE[lk] = launch
     return launch
