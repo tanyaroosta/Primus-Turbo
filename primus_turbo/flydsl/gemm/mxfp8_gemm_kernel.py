@@ -1466,6 +1466,12 @@ _MXFP8_NT_CANDIDATES = [
     (128, 4, 8),
     (128, 16, 8),
 ]
+# NB: GROUP_M=6 probed best at gn=0 (+4.2% 7B_GateUp, +4.5% 70B_QKV) but was NOT
+# added: gm and group_n are SUBSTITUTE routes to the same L2 reuse, so the staged
+# autotune (pick gm at gn=0, then sweep gn on that gm) picks gm6 in stage 1 and
+# then can't reach the better gm8+gn16 combo it diverted from -> ~3% regression on
+# 7B_GateUp. Capturing gm6's gn=0 win needs a joint gm x gn cross-sweep (declined:
+# too costly). gm6+gn0 (~2566) < gm8+gn16 (~2643), so gn already wins this reuse.
 # NN/TN run the winning scale-delivery combo unconditionally (see _get_mxfp8_launch
 # / the compile fns): 1-deep scale prefetch + inline-asm ds_read_b64_tr_b8 +
 # agpr_alloc. The asm tr8 reshapes register allocation so the prefetch's 2nd live
