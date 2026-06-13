@@ -1554,6 +1554,11 @@ def _mx_nt_gn_cands(N):
     if os.environ.get("MX_DISABLE_NT_GN"):
         return []
     n_blocks = (N + _BLOCK_N - 1) // _BLOCK_N
+    # gn=32 was probed and dropped: its only win (NT 7B_GateUp +1.7% over gn16) is
+    # coupled to tile (256,4), but stage-1 picks the tile at the seed band and lands
+    # on (256,8) there, so the gn=32 win isn't reliably reachable — not worth the
+    # extra autotune compile on every N>=16384 shape. {4,8,16} captures the robust
+    # wins. (A fuller tile x gn cross-sweep could reach it but costs far more.)
     return [g for g in (4, 8, 16) if n_blocks >= 2 * g]
 
 
