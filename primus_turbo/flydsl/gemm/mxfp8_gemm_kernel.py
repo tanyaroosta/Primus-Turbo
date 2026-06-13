@@ -1544,13 +1544,14 @@ def _mx_tn_gn(N):
 
 
 def _mx_nt_gn_cands(N):
-    """NT 2D N-band candidate widths for the autotune stage-2 sweep. gn=0 (no band)
-    is always measured in stage 1, so the final pick can never regress. Only offer
-    a band when there are >= 2*gn 256-col N-blocks (else the band can't create the
-    cross-tile B reuse it exists for). Measured winners are shape-dependent (7B
-    GateUp gn16, 70B Down gn16, 70B QKV gn4, 70B GateUp gn0), so we let the
-    per-shape bench pick rather than a single heuristic. Set env MX_DISABLE_NT_GN
-    to force the 1D swizzle (A/B baseline)."""
+    """NT/TN 2D N-band candidate widths for the autotune stage-2 sweep. The seed
+    band (NT gn=0, TN _mx_tn_gn(N)) is measured separately as the baseline, so the
+    final pick can never regress. Only offer a band when there are >= 2*gn 256-col
+    N-blocks (else the band can't create the cross-tile B reuse it exists for).
+    Winners are shape- AND layout-dependent (NT: 7B GateUp gn16, 70B QKV gn8/16;
+    TN: 70B QKV gn16 +6.4%, 70B GateUp gn4 +3.1%), so the per-shape bench picks
+    rather than a single heuristic. Set env MX_DISABLE_NT_GN to force the seed band
+    (A/B baseline: NT -> 1D swizzle, TN -> the shipping heuristic)."""
     import os
 
     if os.environ.get("MX_DISABLE_NT_GN"):
@@ -1560,9 +1561,11 @@ def _mx_nt_gn_cands(N):
 
 
 def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0, gn=0):
-    # NT: gn is the autotuned 2D N-band width (0 = 1D swizzle). TN: keep the fixed
-    # _mx_tn_gn(N) heuristic (its gn autotune is a separate follow-up). NN: no band.
-    eff_gn = gn if layout == "nt" else (_mx_tn_gn(N) if layout == "tn" else 0)
+    # NT/TN: gn is the autotuned 2D N-band width (0 = 1D swizzle). The autotune
+    # seeds TN's sweep with the _mx_tn_gn(N) heuristic so it never regresses. NN
+    # has no band. (Callers that pass gn=0 for TN — e.g. direct probes — get the
+    # 1D swizzle; the production wrapper passes the autotuned gn.)
+    eff_gn = gn if layout in ("nt", "tn") else 0
     lk = (K, bm, gm, xcd, layout, eff_gn)
     launch = _MXFP8_LAUNCH_CACHE.get(lk)
     if launch is None:
@@ -1597,7 +1600,7 @@ def _get_mxfp8_launch(K, bm, gm, xcd, layout="nt", N=0, gn=0):
                 BLOCK_M=bm,
                 BLOCK_N=_BLOCK_N,
                 GROUP_M=gm,
-                group_n=_mx_tn_gn(N),
+                group_n=eff_gn,
                 num_xcd=xcd,
                 scale_pack=_mx_pack(K),
                 b_inline_asm=True,
@@ -1657,36 +1660,44 @@ def _autotune_mxfp8(a8, b8, out_view, a_sc_u8, b_sp, M, N, K, out_dtype, layout=
         except Exception:
             return float("inf")
 
-    # Stage 1: best (BLOCK_M, GROUP_M, num_xcd) at group_n=0 (1D GROUP_M swizzle).
+    # Stage 1: best (BLOCK_M, GROUP_M, num_xcd) at the layout's SEED band width.
+    # NT seeds gn=0 (its native 1D swizzle); TN seeds the shipping _mx_tn_gn(N)
+    # heuristic so the tile is chosen exactly as it was before this autotune — TN's
+    # gn is tile-coupled, so re-selecting the tile at gn=0 could land on a tile the
+    # band can't reuse. NN has no band (seed 0).
+    seed_gn = _mx_tn_gn(N) if layout == "tn" else 0
     best_us = float("inf")
     best = None
     for bm, gm, xcd in cands:
-        us = _time_cfg(bm, gm, xcd, 0)
+        us = _time_cfg(bm, gm, xcd, seed_gn)
         if us < best_us:
             best_us = us
-            best = (bm, gm, xcd, 0)
+            best = (bm, gm, xcd, seed_gn)
     if best is None:
-        best = (_BLOCK_M, 4, 8, 0)  # fall back to the always-valid 256/g4/x8
-    # Stage 2 (NT only): fix the winning tile, sweep the 2D N-band width. The win is
-    # real but small and tile-coupled — direct 200-iter probing shows ~+4% on
-    # 70B_QKV (N=10240) and <1% (noise) elsewhere — so the single-shot 20-iter
+        best = (_BLOCK_M, 4, 8, seed_gn)  # fall back to the always-valid 256/g4/x8
+    # Stage 2 (NT/TN): fix the winning tile, sweep the 2D N-band width. The win is
+    # real but small and tile-coupled — direct 200-iter probing shows +6.4% on
+    # 70B_QKV TN (N=10240, heuristic misses it at gn=0) and +3.1% on 70B_GateUp TN
+    # (heuristic's gn=8 is the wrong width; gn=4 wins) — so the single-shot 20-iter
     # micro-bench is too coarse to resolve it: take the MIN of several reps (the
-    # fastest sample is the least contention-contaminated) and re-measure the gn=0
+    # fastest sample is the least contention-contaminated) and re-measure the SEED
     # baseline the same way for a fair comparison. A band is adopted only if it
-    # clears a 1.5% margin over gn=0 -> no-regression by construction, keeps only
-    # the genuine L2-reuse wins (e.g. 70B_QKV gn=8) and drops the noise ties.
-    gn_cands = _mx_nt_gn_cands(N) if layout == "nt" else []
+    # clears a 1.5% margin over the seed -> no-regression by construction (NT never
+    # below gn=0, TN never below the shipping heuristic), keeping only the genuine
+    # L2-reuse wins and dropping noise ties. gn=0 is always a candidate so a band
+    # the heuristic over-applied can be dropped too.
+    gn_cands = _mx_nt_gn_cands(N) if layout in ("nt", "tn") else []
     if gn_cands:
         bm, gm, xcd, _ = best
 
         def _robust(gn):
             return min(_time_cfg(bm, gm, xcd, gn) for _ in range(4))
 
-        gn0_us = _robust(0)  # re-measured gn=0 baseline (same estimator as the bands)
-        bgn, bus = 0, gn0_us
-        for gn in gn_cands:
+        seed_us = _robust(seed_gn)  # re-measured seed baseline (same estimator as the bands)
+        bgn, bus = seed_gn, seed_us
+        for gn in sorted(set([0] + gn_cands) - {seed_gn}):
             us = _robust(gn)
-            if us < bus and us < gn0_us * 0.985:
+            if us < bus and us < seed_us * 0.985:
                 bgn, bus = gn, us
         best = (bm, gm, xcd, bgn)
     _MXFP8_AUTOTUNE_CACHE[key] = best
