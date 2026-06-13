@@ -385,6 +385,7 @@ def _compile_dense_nn(
     BLOCK_M: int = 256,
     BLOCK_N: int = 256,
     GROUP_M: int = 4,
+    group_n: int = 0,  # 0 = 1D GROUP_M swizzle; >0 = 2D N-band (big-N L2 reuse)
     num_xcd: int = 8,  # XCD-aware PID remap for per-XCD L2 reuse (MI355X = 8 XCD); 1 disables. See xcd_remap_pid.
     waves_per_eu: int = 2,
     agpr_alloc: int = 0,
@@ -468,18 +469,11 @@ def _compile_dense_nn(
         wave_id = fx.thread_idx.x // 64
         wave_m = wave_id // 4
         wave_n = wave_id % 4
-        # Super-block tile swizzle for L2 reuse; group_size_m clamps the last
-        # band so any GROUP_M >= 1 is correct (same as NT).
+        # Super-block tile swizzle for L2 reuse. group_n=0: 1D GROUP_M (bit-identical
+        # to the prior inline divmod); group_n>0: 2D N-band (big-N B-restream reuse).
         num_pid_m = ceildiv(c_m, BLOCK_M)
         pid = xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
-        num_pid_in_group = GROUP_M * n_blocks
-        group_id = pid // num_pid_in_group
-        pid_in_group = pid % num_pid_in_group
-        first_pid_m = group_id * GROUP_M
-        remaining_m = num_pid_m - first_pid_m
-        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
-        block_m = first_pid_m + (pid_in_group % group_size_m)
-        block_n = pid_in_group // group_size_m
+        block_m, block_n = _dense_block_mn(pid, num_pid_m, n_blocks, GROUP_M, group_n)
 
         # A: same as NT.
         A0_gl_offset = (block_m * BLOCK_M) * K
@@ -1063,63 +1057,91 @@ _NN_AUTOTUNE_CACHE: dict = {}
 def _autotune_nn_dispatch(args, M, N, K, cbsz=0, blgp=0, out_fp16=False):
     """First-call bench NN candidates, cache best (launch, cfg) by (M,N,K).
 
-    Runtime micro-benches each (BM, GROUP_M, num_xcd, AG) candidate,
-    finite-checks the output, times 2-warmup + 20-iter, and caches the
-    fastest by shape.
+    Stage 1: micro-bench each (BM, GROUP_M, num_xcd, AG) candidate at group_n=0
+    (inline-asm ds_read_b64_tr_b8 on by default), finite-check, time 2-warmup +
+    20-iter, keep the fastest.
+    Stage 2: fix that cfg and sweep the 2D N-band width group_n (NN B is [K,N]
+    N-contig, same big-N re-stream as TN). Adopt a band only when a MIN-of-4 robust
+    timing clears a 1.5% margin over the re-measured group_n=0 baseline ->
+    no-regression by construction. Mirrors the NT/TN autotune.
     """
+    import os
+
     import torch as _torch
 
     key = (M, N, K, cbsz, blgp, out_fp16)
     if key in _NN_AUTOTUNE_CACHE:
         return _NN_AUTOTUNE_CACHE[key]
     out_view = args[2]
-    best_us = float("inf")
-    best = None
-    for bm, gm, xcd, ag in _NN_CANDIDATES:
-        # odd-M (M % bm != 0) is fine: the partial last M-tile is
-        # bounded by c_m (StoreCPerTensor clamp) and the global SRD (HW OOB
-        # clamp on the A G2S load), so no even-tiling filter is needed.
+
+    def _make(bm, gm, xcd, ag, gn):
+        # inline-asm ds_read_b64_tr_b8 on by default (drops the per-K-iter
+        # compiler-auto vmcnt(0) drains).
+        return _compile_dense_nn(
+            K=K,
+            BLOCK_M=bm,
+            BLOCK_N=256,
+            GROUP_M=gm,
+            group_n=gn,
+            num_xcd=xcd,
+            agpr_alloc=ag,
+            b_inline_asm_load=True,
+            vmcnt_hint=2,
+            cbsz=cbsz,
+            blgp=blgp,
+            out_fp16=out_fp16,
+        )
+
+    def _time(launch, reps=1):
+        """(min-of-reps us, compiled) or (inf, None) on failure / non-finite."""
         try:
-            # inline-asm ds_read_b64_tr_b8 on by default (drops the per-K-iter
-            # compiler-auto vmcnt(0) drains).
-            launch = _compile_dense_nn(
-                K=K,
-                BLOCK_M=bm,
-                BLOCK_N=256,
-                GROUP_M=gm,
-                num_xcd=xcd,
-                agpr_alloc=ag,
-                b_inline_asm_load=True,
-                vmcnt_hint=2,
-                cbsz=cbsz,
-                blgp=blgp,
-                out_fp16=out_fp16,
-            )
             c = _get_compiled_dense(launch, args)
             c(*args)
             _torch.cuda.synchronize()
-            sample = out_view.view(-1)[:1024].float()
-            if not _torch.isfinite(sample).all().item():
-                continue
+            if not _torch.isfinite(out_view.view(-1)[:1024].float()).all().item():
+                return float("inf"), None
             for _ in range(2):
                 c(*args)
             _torch.cuda.synchronize()
-            e0 = _torch.cuda.Event(enable_timing=True)
-            e1 = _torch.cuda.Event(enable_timing=True)
-            _torch.cuda.synchronize()
-            e0.record()
-            for _ in range(20):
-                c(*args)
-            e1.record()
-            _torch.cuda.synchronize()
-            us = e0.elapsed_time(e1) * 1000.0 / 20
-            if us < best_us:
-                best_us = us
-                best = (launch, (bm, gm, xcd, ag))
+            best_us = float("inf")
+            for _ in range(reps):
+                e0 = _torch.cuda.Event(enable_timing=True)
+                e1 = _torch.cuda.Event(enable_timing=True)
+                e0.record()
+                for _ in range(20):
+                    c(*args)
+                e1.record()
+                _torch.cuda.synchronize()
+                best_us = min(best_us, e0.elapsed_time(e1) * 1000.0 / 20)
+            return best_us, c
         except Exception:
-            continue
+            return float("inf"), None
+
+    # Stage 1: best (BLOCK_M, GROUP_M, num_xcd, AGPR) at group_n=0. odd-M is fine
+    # (StoreCPerTensor clamp + global SRD HW OOB clamp bound the partial last tile).
+    best_us = float("inf")
+    best = None
+    for bm, gm, xcd, ag in _NN_CANDIDATES:
+        launch = _make(bm, gm, xcd, ag, 0)
+        us, _c = _time(launch)
+        if us < best_us:
+            best_us = us
+            best = (launch, (bm, gm, xcd, ag, 0))
     if best is None:
         raise RuntimeError(f"NN autotune found no working cfg for ({M},{N},{K})")
+    # Stage 2: fix the winning cfg, sweep the 2D N-band width (robust + margin).
+    bm, gm, xcd, ag, _ = best[1]
+    n_blocks = (N + 255) // 256
+    gn_cands = [] if os.environ.get("MX_DISABLE_NT_GN") else [g for g in (4, 8, 16) if n_blocks >= 2 * g]
+    if gn_cands:
+        gn0_us, _ = _time(_make(bm, gm, xcd, ag, 0), reps=4)  # robust gn=0 baseline (margin ref)
+        bus = gn0_us
+        for gn in gn_cands:
+            launch = _make(bm, gm, xcd, ag, gn)
+            us, _c = _time(launch, reps=4)
+            if us < bus and us < gn0_us * 0.985:
+                bus = us
+                best = (launch, (bm, gm, xcd, ag, gn))
     _NN_AUTOTUNE_CACHE[key] = best
     return best
 
