@@ -68,6 +68,7 @@ class FP8GroupedGemmBlockFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
     ):
+        assert config.use_nt_layout_gemm_for_bwd, "use_nt_layout_gemm_for_bwd must be True"
         assert config.granularity == ScalingGranularity.BLOCKWISE
         assert config.block_size in [128], "Only block_size 128 is supported currently."
         assert a.ndim == 2, "Input tensor must be 2-dimensional."
