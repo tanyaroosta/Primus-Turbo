@@ -11,11 +11,11 @@
 // the split `s_wait_dscnt` counter instead.
 #if defined(__gfx1250__)
 #define PRIMUS_TURBO_WAIT_DS_STR "s_wait_dscnt 0"
+#define FINAL_MASK 0xffffffffULL
 #else
 #define PRIMUS_TURBO_WAIT_DS_STR "s_waitcnt lgkmcnt(0)"
-#endif
-
 #define FINAL_MASK 0xffffffffffffffffULL
+#endif
 
 namespace primus_turbo {
 
@@ -175,8 +175,6 @@ template <template <class> class Func, typename T> PRIMUS_TURBO_DEVICE T BlockRe
  *   - 0x041F: AND=1  — combine lanes distance 1
  *   - 0x081F: AND=2  — distance 2
  *   - 0x101F: AND=4  — distance 4 (used inside warp_reduce_max_8_dpp)
- *
- * Reference: AMD CDNA4 ISA, ds_swizzle_b32 (page 480)
  */
 
 PRIMUS_TURBO_DEVICE float ds_swizzle_xor1(float val) {
@@ -231,30 +229,58 @@ PRIMUS_TURBO_DEVICE float warp_reduce_max_8_dpp(float val) {
     uint32_t tmp;
 
     // Step 1: Exchange with thread 4 positions away
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x101F" : "=v"(tmp) : "v"(v));
-    asm volatile(PRIMUS_TURBO_WAIT_DS_STR :::);
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x101F\n\t" PRIMUS_TURBO_WAIT_DS_STR
+                 : "=v"(tmp)
+                 : "v"(v));
     val = fmaxf(val, uint_as_float(tmp));
     v   = float_as_uint(val);
 
     // Step 2: Exchange with thread 2 positions away
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081F" : "=v"(tmp) : "v"(v));
-    asm volatile(PRIMUS_TURBO_WAIT_DS_STR :::);
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081F\n\t" PRIMUS_TURBO_WAIT_DS_STR
+                 : "=v"(tmp)
+                 : "v"(v));
     val = fmaxf(val, uint_as_float(tmp));
     v   = float_as_uint(val);
 
     // Step 3: Exchange with adjacent thread
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041F" : "=v"(tmp) : "v"(v));
-    asm volatile(PRIMUS_TURBO_WAIT_DS_STR :::);
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041F\n\t" PRIMUS_TURBO_WAIT_DS_STR
+                 : "=v"(tmp)
+                 : "v"(v));
     val = fmaxf(val, uint_as_float(tmp));
 
     return val;
 }
 
-PRIMUS_TURBO_DEVICE float warp_reduce_max_64_dpp(float val) {
+// Reduce max across each group of 4 consecutive lanes (THREADS_PER_ROW == 4).
+// Same as warp_reduce_max_8_dpp but without the xor-4 step. The LDS wait is
+// fused into the swizzle asm (see warp_reduce_max_8_dpp for why).
+PRIMUS_TURBO_DEVICE float warp_reduce_max_4_dpp(float val) {
+    uint32_t v = float_as_uint(val);
+    uint32_t tmp;
+
+    // Step 1: Exchange with thread 2 positions away
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081F\n\t" PRIMUS_TURBO_WAIT_DS_STR
+                 : "=v"(tmp)
+                 : "v"(v));
+    val = fmaxf(val, uint_as_float(tmp));
+    v   = float_as_uint(val);
+
+    // Step 2: Exchange with adjacent thread
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041F\n\t" PRIMUS_TURBO_WAIT_DS_STR
+                 : "=v"(tmp)
+                 : "v"(v));
+    val = fmaxf(val, uint_as_float(tmp));
+
+    return val;
+}
+
+PRIMUS_TURBO_DEVICE float warp_reduce_max_all_dpp(float val) {
     val = warp_reduce_max_8_dpp(val);
     val = fmaxf(val, ds_swizzle_xor8(val));
     val = fmaxf(val, ds_swizzle_xor16(val));
-    val = fmaxf(val, __shfl_xor_sync(FINAL_MASK, val, 32, THREADS_PER_WARP));
+    if constexpr (THREADS_PER_WARP == 64) {
+        val = fmaxf(val, __shfl_xor_sync(FINAL_MASK, val, 32, THREADS_PER_WARP));
+    }
     return val;
 }
 

@@ -23,6 +23,7 @@
 #include <atomic>
 
 #include "primus_turbo/common.h"
+#include "primus_turbo/device/quant_utils.cuh"
 #include "primus_turbo/device/reduce.cuh"
 #include "primus_turbo/device/shuffle.cuh"
 #include "primus_turbo/device/utils.cuh"
@@ -143,123 +144,9 @@ __device__ __forceinline__ void rht16_inplace(float &v0, float &v1, float &v2, f
 // QUANTIZATION - E8M0 Scale Computation and FP4 Conversion
 // ============================================================================
 
-/*
- * E8M0 Scale Computation
- * ----------------------
- * Computes the E8M0 format scale factor for MXFP4 quantization.
- * E8M0 = 8-bit exponent only (no mantissa), representing powers of 2.
- *
- */
-__device__ __forceinline__ void compute_tile_scale(float r_amax, float &r_scale_native,
-                                                   uint8_t &r_scale_e8m0) {
-    using namespace primus_turbo::detail;
-
-    constexpr int hp_mbits    = FP32_MANTISSA_BITS;
-    constexpr int hp_ebits    = FP32_EXPONENT_BITS;
-    constexpr int hp_exp_bias = FP32_EXPONENT_EXP_BIAS;
-
-    constexpr int mbits              = FP4_MANTISSA_BITS;
-    constexpr int target_max_pow2    = FP4_TARGET_MAX_POW2;
-    constexpr int e8m0_exponent_bias = E8M0_EXPONENT_BIAS;
-
-    uint32_t amax_bits = float_as_uint(r_amax);
-
-    // round even (adaptive)
-    int val_to_add     = 1 << (hp_mbits - mbits - 1);
-    int hp_exp_mask    = (1 << (hp_ebits + 1)) - 1;
-    int extracted_pow2 = (((amax_bits + val_to_add) >> hp_mbits) & hp_exp_mask) - hp_exp_bias;
-    extracted_pow2     = extracted_pow2 - target_max_pow2;
-
-    // Clamp to exponents that can be represented in e8m0.
-    // Add 1 to upper bound to preserve NaN encoding behavior.
-    int scale_e8m0_unbiased = extracted_pow2;
-    scale_e8m0_unbiased =
-        scale_e8m0_unbiased > -e8m0_exponent_bias ? scale_e8m0_unbiased : -e8m0_exponent_bias;
-    scale_e8m0_unbiased   = scale_e8m0_unbiased < (e8m0_exponent_bias + 1) ? scale_e8m0_unbiased
-                                                                           : (e8m0_exponent_bias + 1);
-    int scale_e8m0_biased = scale_e8m0_unbiased + e8m0_exponent_bias;
-
-    // Store scale
-    r_scale_e8m0   = (uint8_t) scale_e8m0_biased;
-    r_scale_native = uint_as_float((uint32_t) scale_e8m0_biased << hp_mbits);
-}
-
-/*
- * FP32 to FP4 Conversion
- * ----------------------
- * Converts 4 FP32 values to 4 FP4 values using AMD hardware instruction.
- *
- * v_cvt_scalef32_pk_fp4_f32:
- *   - Converts 2 FP32 inputs to 2 FP4 outputs (packed in 8 bits)
- *   - Applies scaling during conversion
- *   - FP4 format: E2M1 (1 sign bit + 2 exponent bits + 1 mantissa bit)
- *
- * Reference: AMD CDNA4 ISA, v_cvt_scalef32_pk_fp4_f32 (page 390)
- */
-__device__ __forceinline__ uint16_t cvt_f32x4_to_fp4x4(float v0, float v1, float v2, float v3,
-                                                       float scale) {
-#if defined(__gfx950__)
-    uint16_t result = 0;
-
-    // Convert first pair (v0, v1) to 8-bit packed FP4
-    asm volatile("v_cvt_scalef32_pk_fp4_f32 %0, %1, %2, %3"
-                 : "+v"(result)
-                 : "v"(v0), "v"(v1), "v"(scale));
-
-    // Convert second pair (v2, v3) to 8-bit packed FP4
-    uint16_t tmp = 0;
-    asm volatile("v_cvt_scalef32_pk_fp4_f32 %0, %1, %2, %3"
-                 : "+v"(tmp)
-                 : "v"(v2), "v"(v3), "v"(scale));
-
-    // Combine into 16-bit result (4 FP4 values)
-    result |= (tmp << 8);
-    return result;
-#else
-    __builtin_trap();
-    return 0;
-#endif
-}
-
-/*
- * FP32 to FP4 Conversion with Stochastic Rounding
- * ----------------------
- * Converts 4 FP32 values to 4 FP4 values using AMD hardware instruction.
- *
- * v_cvt_scalef32_sr_pk_fp4_f32:
- *   - Converts 2 FP32 inputs to 2 FP4 outputs (packed in 8 bits)
- *   - Applies scaling during conversion
- *   - FP4 format: E2M1 (1 sign bit + 2 exponent bits + 1 mantissa bit)
- *
- * Reference: AMD CDNA4 ISA, v_cvt_scalef32_pk_fp4_f32 (page 390)
- */
-__device__ __forceinline__ uint16_t cvt_f32x4_to_fp4x4_sr(float v0, float v1, float v2, float v3,
-                                                          float scale, uint32_t rng) {
-#if defined(__gfx950__)
-    uint16_t result = 0;
-
-    uint64_t v0_v1_packed = ((uint64_t) float_as_uint(v1) << 32) | (uint64_t) float_as_uint(v0);
-    uint64_t v2_v3_packed = ((uint64_t) float_as_uint(v3) << 32) | (uint64_t) float_as_uint(v2);
-
-    // Convert first pair (v0, v1) to 8-bit packed FP4
-    asm volatile("v_cvt_scalef32_sr_pk_fp4_f32 %0, %1, %2, %3"
-                 : "+v"(result)
-                 : "v"(v0_v1_packed), "v"(rng), "v"(scale));
-
-    // Convert second pair (v2, v3) to 8-bit packed FP4
-    uint16_t tmp = 0;
-    asm volatile("v_cvt_scalef32_sr_pk_fp4_f32 %0, %1, %2, %3"
-                 : "+v"(tmp)
-                 : "v"(v2_v3_packed), "v"(rng), "v"(scale));
-
-    // Combine into 16-bit result (4 FP4 values)
-    result |= (tmp << 8);
-    return result;
-#else
-    __builtin_trap();
-    return 0;
-#endif
-}
+// NOTE: compute_tile_scale<OType>, cvt_f32x4_to_fp4x4 and cvt_f32x4_to_fp4x4_sr
+// now live in primus_turbo/device/quant_utils.cuh (shared with the MXFP8
+// kernels). MXFP4 call sites use compute_tile_scale<dtype::float4x2_e2m1>.
 
 /*
  * MXFP4 Single-Direction Quantization Kernel
@@ -456,10 +343,10 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_kernel(
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++)
                 tile_amax = fmaxf(tile_amax, r_amax[pass]);
-            tile_amax = warp_reduce_max_64_dpp(tile_amax);
+            tile_amax = warp_reduce_max_all_dpp(tile_amax);
             float   tile_scale_native;
             uint8_t tile_scale_e8m0;
-            compute_tile_scale(tile_amax, tile_scale_native, tile_scale_e8m0);
+            compute_tile_scale<dtype::float4x2_e2m1>(tile_amax, tile_scale_native, tile_scale_e8m0);
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++) {
                 r_scale_native[pass] = tile_scale_native;
@@ -468,7 +355,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_kernel(
         } else {
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++)
-                compute_tile_scale(r_amax[pass], r_scale_native[pass], r_scale_e8m0[pass]);
+                compute_tile_scale<dtype::float4x2_e2m1>(r_amax[pass], r_scale_native[pass],
+                                                         r_scale_e8m0[pass]);
         }
 
         // ================================================================
@@ -771,10 +659,10 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
 #pragma unroll
             for (int p = 0; p < PASSES_PER_TILE; p++)
                 tile_amax = fmaxf(tile_amax, r_rowwise_amax[p]);
-            tile_amax = warp_reduce_max_64_dpp(tile_amax);
+            tile_amax = warp_reduce_max_all_dpp(tile_amax);
             float   r_scale_native;
             uint8_t r_scale_e8m0;
-            compute_tile_scale(tile_amax, r_scale_native, r_scale_e8m0);
+            compute_tile_scale<dtype::float4x2_e2m1>(tile_amax, r_scale_native, r_scale_e8m0);
 #pragma unroll
             for (int p = 0; p < PASSES_PER_TILE; p++) {
                 r_rowwise_scale_native[p] = r_scale_native;
@@ -783,8 +671,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
         } else {
 #pragma unroll
             for (int p = 0; p < PASSES_PER_TILE; p++)
-                compute_tile_scale(r_rowwise_amax[p], r_rowwise_scale_native[p],
-                                   r_rowwise_scale_e8m0[p]);
+                compute_tile_scale<dtype::float4x2_e2m1>(
+                    r_rowwise_amax[p], r_rowwise_scale_native[p], r_rowwise_scale_e8m0[p]);
         }
 
         // ================================================================
@@ -907,10 +795,10 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
 #pragma unroll
             for (int p = 0; p < PASSES_PER_TILE; p++)
                 tile_amax = fmaxf(tile_amax, r_colwise_amax[p]);
-            tile_amax = warp_reduce_max_64_dpp(tile_amax);
+            tile_amax = warp_reduce_max_all_dpp(tile_amax);
             float   r_scale_native;
             uint8_t r_scale_e8m0;
-            compute_tile_scale(tile_amax, r_scale_native, r_scale_e8m0);
+            compute_tile_scale<dtype::float4x2_e2m1>(tile_amax, r_scale_native, r_scale_e8m0);
 #pragma unroll
             for (int p = 0; p < PASSES_PER_TILE; p++) {
                 r_colwise_scale_native[p] = r_scale_native;
@@ -919,8 +807,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
         } else {
 #pragma unroll
             for (int p = 0; p < PASSES_PER_TILE; p++)
-                compute_tile_scale(r_colwise_amax[p], r_colwise_scale_native[p],
-                                   r_colwise_scale_e8m0[p]);
+                compute_tile_scale<dtype::float4x2_e2m1>(
+                    r_colwise_amax[p], r_colwise_scale_native[p], r_colwise_scale_e8m0[p]);
         }
 
         // ================================================================
