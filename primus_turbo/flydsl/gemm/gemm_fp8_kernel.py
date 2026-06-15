@@ -1349,3 +1349,20 @@ def gemm_fp8_tensorwise_flydsl_kernel(
     if trans_c:
         return out.t().contiguous()
     return out
+
+
+# Opt-in: PRIMUS_TURBO_FLYDSL_TILE=1 rebinds the builders to the shared
+# decoupled tile path (bit-identical machine code; see tile.py). The autotune
+# resolves _compile_dense_* as globals at call time, so this leaves them untouched.
+import os as _os  # noqa: E402
+
+if _os.environ.get("PRIMUS_TURBO_FLYDSL_TILE", "0") == "1":
+    from primus_turbo.flydsl.gemm.tile import (  # noqa: E402
+        compile_dense_nn_tiled as _compile_dense_nn,
+    )
+    from primus_turbo.flydsl.gemm.tile import (
+        compile_dense_nt_tiled as _compile_dense_nt,
+    )
+    from primus_turbo.flydsl.gemm.tile import (
+        compile_dense_tn_tiled as _compile_dense_tn,
+    )
